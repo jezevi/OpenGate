@@ -16,14 +16,14 @@ VSVersionInfo(
         StringTable(
           '040904B0',
           [
-            StringStruct('CompanyName', 'OpenGate Open Source Project'),
+            StringStruct('CompanyName', 'made by Jez'),
             StringStruct('FileDescription', 'OpenGate Selective DPI & Telegram Connection Helper'),
-            StringStruct('FileVersion', '1.2.0.0'),
+            StringStruct('FileVersion', '2.0.2.0'),
             StringStruct('InternalName', 'OpenGate'),
-            StringStruct('LegalCopyright', 'OpenGate Open Source (Uses signed WinDivert 2.2)'),
+            StringStruct('LegalCopyright', 'OpenGate — made by Jez (Uses signed WinDivert 2.2)'),
             StringStruct('OriginalFilename', 'OpenGate.exe'),
             StringStruct('ProductName', 'OpenGate'),
-            StringStruct('ProductVersion', '1.2.0.0')
+            StringStruct('ProductVersion', '2.0.2.0')
           ]
         )
       ]
