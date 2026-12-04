@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Build & Release artifacts
+build/
+dist/
+dist_stage/
+dist_release/
+dist_v*/
+backups/
+*.exe
+*.zip
+
+# Runtime logs, local cache & synced mirrors
+*.log
+network_profiles.json
+lists/rkn_domains.txt
+gui_error.log
+
+# IDE
+.vscode/
+.idea/

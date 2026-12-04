@@ -1,0 +1,1433 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenGate</title>
+  <style>
+    :root {
+      --bg-base: #faf7f0;
+      --surface: #ffffff;
+      --surface-alt: #f4f1ea;
+      --ink: #111111;
+      --text: #111111;
+      --muted: #52525b;
+      --yellow: #facc15;
+      --green: #22c55e;
+      --pink: #ff4d79;
+      --purple: #a78bfa;
+      --lime: #a3e635;
+      --cream: #fde68a;
+      --sky: #7dd3fc;
+      --border: 2px solid #111111;
+      --shadow-sm: 2px 2px 0 #111111;
+      --shadow: 3px 3px 0 #111111;
+      --shadow-lg: 4px 4px 0 #111111;
+    }
+
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    input, textarea {
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--bg-base);
+      font-family: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+      color: var(--text);
+      overflow: hidden;
+    }
+
+    .shell {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      background: var(--bg-base);
+      border: 2.5px solid var(--ink);
+      display: flex;
+      flex-direction: column;
+      padding: 14px 16px 12px;
+      overflow: hidden;
+    }
+
+    /* Subtle Neo-Brutalist corner geometry */
+    .orb {
+      position: absolute;
+      pointer-events: none;
+      border: 2px solid var(--ink);
+      opacity: 0.92;
+      transition: transform 0.35s ease, background 0.3s ease;
+    }
+
+    .orb-1 {
+      width: 126px;
+      height: 126px;
+      border-radius: 50%;
+      top: -72px;
+      left: -58px;
+      background: var(--pink);
+    }
+
+    .orb-2 {
+      width: 150px;
+      height: 150px;
+      border-radius: 28px;
+      transform: rotate(-14deg);
+      bottom: -98px;
+      right: -76px;
+      background: var(--purple);
+    }
+
+    .shell.active .orb-1 {
+      background: var(--lime);
+      transform: scale(1.06);
+    }
+
+    .shell.active .orb-2 {
+      background: var(--yellow);
+    }
+
+    /* Top bar */
+    .topbar {
+      position: relative;
+      z-index: 3;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex: 1;
+      padding: 3px 0;
+      cursor: grab;
+    }
+
+    .brand:active {
+      cursor: grabbing;
+    }
+
+    .dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      border: 2px solid var(--ink);
+      background: #e4e4e7;
+      transition: background 0.25s ease, transform 0.25s ease;
+    }
+
+    .shell.active .dot {
+      background: var(--green);
+      transform: scale(1.1);
+    }
+
+    .brand-name {
+      font-size: 16px;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+    }
+
+    .badge {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: var(--border);
+      box-shadow: 2px 2px 0 var(--ink);
+      color: var(--ink);
+    }
+
+    .badge.ok {
+      background: #bbf7d0;
+    }
+
+    .badge.warn {
+      background: var(--yellow);
+    }
+
+    .win-btns {
+      display: flex;
+      gap: 7px;
+    }
+
+    .win-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      border: var(--border);
+      background: var(--surface);
+      box-shadow: var(--shadow-sm);
+      color: var(--ink);
+      display: grid;
+      place-items: center;
+      font-size: 14px;
+      font-weight: 800;
+      line-height: 1;
+      cursor: pointer;
+      transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.12s ease;
+    }
+
+    .win-btn:hover {
+      background: var(--cream);
+    }
+
+    .win-btn:active {
+      transform: translate(2px, 2px);
+      box-shadow: 0 0 0 var(--ink);
+    }
+
+    .win-btn.close:hover {
+      background: var(--pink);
+      color: #fff;
+    }
+
+    /* Chunky Neo-Brutalist segmented tabs */
+    .tabs {
+      position: relative;
+      z-index: 3;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      padding: 4px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: var(--border);
+      box-shadow: var(--shadow);
+      margin-bottom: 10px;
+    }
+
+    .tab-btn {
+      padding: 6px 8px;
+      border-radius: 8px;
+      border: 2px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+
+    .tab-btn:hover {
+      color: var(--ink);
+      background: var(--surface-alt);
+    }
+
+    .tab-btn.active {
+      background: var(--yellow);
+      border-color: var(--ink);
+      color: var(--ink);
+      box-shadow: 2px 2px 0 var(--ink);
+    }
+
+    /* Alert banners */
+    .alert-strip {
+      position: relative;
+      z-index: 3;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 9px;
+      padding: 8px 10px;
+      border-radius: 11px;
+      border: var(--border);
+      box-shadow: var(--shadow-sm);
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1.35;
+      color: var(--ink);
+    }
+
+    .alert-strip.visible {
+      display: flex;
+    }
+
+    .alert-strip.proxy-warn {
+      background: var(--cream);
+    }
+
+    .alert-strip.error {
+      background: #fecdd3;
+    }
+
+    .alert-strip.info {
+      background: #dbeafe;
+    }
+
+    /* Main scroll body */
+    .tab-viewport {
+      position: relative;
+      z-index: 2;
+      flex: 1;
+      overflow-y: auto;
+      padding: 2px 4px 4px 0;
+      margin-right: -4px;
+    }
+
+    .tab-viewport::-webkit-scrollbar {
+      width: 5px;
+    }
+
+    .tab-viewport::-webkit-scrollbar-thumb {
+      background: var(--ink);
+      border-radius: 999px;
+    }
+
+    .tab-panel {
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      padding-bottom: 6px;
+    }
+
+    .tab-panel.active {
+      display: flex;
+    }
+
+    /* Hero power card */
+    .hero-card {
+      padding: 13px 12px 11px;
+      border-radius: 14px;
+      background: var(--surface);
+      border: var(--border);
+      box-shadow: var(--shadow-lg);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    .power-wrap {
+      position: relative;
+      width: 98px;
+      height: 98px;
+      display: grid;
+      place-items: center;
+    }
+
+    .power-ring {
+      position: absolute;
+      inset: 2px;
+      border-radius: 18px;
+      border: 2px dashed rgba(17, 17, 17, 0.25);
+      pointer-events: none;
+      transition: all 0.3s ease;
+    }
+
+    .shell.active .power-ring {
+      border-style: solid;
+      border-color: var(--ink);
+      background: var(--lime);
+      transform: rotate(6deg);
+    }
+
+    .power-btn {
+      position: relative;
+      z-index: 2;
+      width: 82px;
+      height: 82px;
+      border-radius: 16px;
+      border: 2.5px solid var(--ink);
+      background: var(--yellow);
+      box-shadow: var(--shadow);
+      color: var(--ink);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.2s ease;
+    }
+
+    .power-btn:hover {
+      transform: translate(-1px, -1px);
+      box-shadow: 4px 4px 0 var(--ink);
+    }
+
+    .power-btn:active {
+      transform: translate(2px, 2px);
+      box-shadow: 1px 1px 0 var(--ink);
+    }
+
+    .shell.active .power-btn {
+      background: var(--green);
+      color: #ffffff;
+    }
+
+    .status-text {
+      margin-top: 9px;
+      font-size: 15.5px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+
+    .bento-stats {
+      margin-top: 9px;
+      width: 100%;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 7px;
+    }
+
+    .stat-tile {
+      padding: 6px 8px;
+      border-radius: 10px;
+      background: var(--surface-alt);
+      border: var(--border);
+      box-shadow: var(--shadow-sm);
+      text-align: center;
+    }
+
+    .stat-val {
+      font-size: 13px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    .stat-lbl {
+      font-size: 9.5px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-top: 1px;
+    }
+
+    /* Section header */
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 2px;
+    }
+
+    .section-title {
+      font-size: 11px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink);
+    }
+
+    .pill-btn {
+      padding: 5px 11px;
+      border-radius: 9px;
+      border: var(--border);
+      background: var(--yellow);
+      box-shadow: var(--shadow-sm);
+      color: var(--ink);
+      font-size: 10.5px;
+      font-weight: 800;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.12s ease;
+    }
+
+    .pill-btn:hover {
+      background: #fde047;
+    }
+
+    .pill-btn:active {
+      transform: translate(2px, 2px);
+      box-shadow: 0 0 0 var(--ink);
+    }
+
+    .pill-btn:disabled {
+      opacity: 0.5;
+      cursor: wait;
+    }
+
+    .pill-btn.warn {
+      background: var(--cream);
+    }
+
+    .pill-btn.danger {
+      background: var(--pink);
+      color: #ffffff;
+    }
+
+    /* Strategy cards */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .strat-card {
+      text-align: left;
+      padding: 9px 10px;
+      border-radius: 12px;
+      border: var(--border);
+      background: var(--surface);
+      box-shadow: var(--shadow-sm);
+      color: var(--ink);
+      cursor: pointer;
+      transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.12s ease;
+    }
+
+    .strat-card:hover {
+      background: var(--surface-alt);
+    }
+
+    .strat-card:active {
+      transform: translate(2px, 2px);
+      box-shadow: 0 0 0 var(--ink);
+    }
+
+    .strat-card.selected {
+      background: var(--purple);
+      color: #111111;
+      box-shadow: var(--shadow);
+    }
+
+    .strat-title {
+      font-size: 12px;
+      font-weight: 800;
+      margin-bottom: 2px;
+    }
+
+    .strat-sub {
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    .strat-card.selected .strat-sub {
+      color: #1f2937;
+    }
+
+    /* Service collection chips (inspired by reference folder cards) */
+    .svc-chip {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 10px;
+      border-radius: 11px;
+      border: var(--border);
+      background: var(--surface);
+      box-shadow: var(--shadow-sm);
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.14s ease;
+    }
+
+    .svc-chip:hover {
+      background: var(--surface-alt);
+    }
+
+    .svc-chip:active {
+      transform: translate(2px, 2px);
+      box-shadow: 0 0 0 var(--ink);
+    }
+
+    .svc-chip.on { box-shadow: var(--shadow); }
+    #svc-telegram.on { background: #bae6fd; }
+    #svc-discord.on { background: #ddd6fe; }
+    #svc-youtube.on { background: #fecdd3; }
+    #svc-meta_x.on { background: #fde68a; }
+    #svc-popular.on { background: #d9f99d; }
+    #svc-dev_media.on { background: #fed7aa; }
+    #svc-rf_registry.on { background: #bbf7d0; }
+
+    .svc-chip.wide {
+      grid-column: span 2;
+    }
+
+    .mini-switch {
+      width: 32px;
+      height: 18px;
+      flex-shrink: 0;
+      border-radius: 999px;
+      border: 2px solid var(--ink);
+      background: #e4e4e7;
+      position: relative;
+      transition: background 0.18s ease;
+    }
+
+    .mini-switch::after {
+      content: "";
+      position: absolute;
+      top: 1px;
+      left: 1px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      border: 1.5px solid var(--ink);
+      background: #ffffff;
+      transition: transform 0.18s ease;
+    }
+
+    .on .mini-switch {
+      background: var(--green);
+    }
+
+    .on .mini-switch::after {
+      transform: translateX(14px);
+    }
+
+    /* Bento container cards */
+    .bento-card {
+      padding: 11px 12px;
+      border-radius: 13px;
+      border: var(--border);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .row-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 11px;
+      border-radius: 12px;
+      border: var(--border);
+      background: var(--surface);
+      box-shadow: var(--shadow-sm);
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--ink);
+      cursor: pointer;
+      transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.14s ease;
+    }
+
+    .row-item:hover {
+      background: var(--surface-alt);
+    }
+
+    .row-item:active {
+      transform: translate(2px, 2px);
+      box-shadow: 0 0 0 var(--ink);
+    }
+
+    .row-item.on {
+      background: #f0fdf4;
+    }
+
+    .row-sub {
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    /* Overview quick chips */
+    .status-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .chip-tag {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 4px 9px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1.5px solid var(--ink);
+      box-shadow: 2px 2px 0 var(--ink);
+      color: var(--ink);
+    }
+
+    .chip-tag.ok {
+      background: #bbf7d0;
+    }
+
+    .chip-tag.warn {
+      background: var(--yellow);
+    }
+
+    /* Diagnostics tiles */
+    .diag-tile {
+      padding: 8px 9px;
+      border-radius: 10px;
+      border: var(--border);
+      background: var(--surface-alt);
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .diag-tile.ok {
+      background: #bbf7d0;
+    }
+
+    .diag-tile.dpi_blocked {
+      background: var(--yellow);
+    }
+
+    .diag-tile.ip_blocked,
+    .diag-tile.dns_error {
+      background: #fecdd3;
+    }
+
+    .diag-name {
+      font-size: 11.5px;
+      font-weight: 800;
+      color: var(--ink);
+    }
+
+    .diag-state {
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    /* Inputs */
+    .field-label {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--muted);
+    }
+
+    .glass-input, .glass-textarea {
+      width: 100%;
+      border-radius: 10px;
+      border: var(--border);
+      background: var(--surface-alt);
+      box-shadow: inset 1px 1px 0 rgba(17, 17, 17, 0.08);
+      color: var(--ink);
+      font-family: "Cascadia Mono", "Consolas", monospace;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 7px 9px;
+      outline: none;
+      transition: background 0.14s ease;
+    }
+
+    .glass-input:focus, .glass-textarea:focus {
+      background: #ffffff;
+    }
+
+    .glass-textarea {
+      resize: none;
+      min-height: 54px;
+      line-height: 1.38;
+    }
+
+    .inline-form {
+      display: flex;
+      gap: 7px;
+      align-items: center;
+    }
+
+    /* Footer + log drawer */
+    .footer {
+      position: relative;
+      z-index: 3;
+      margin-top: 8px;
+      padding-top: 7px;
+      border-top: 2px solid var(--ink);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .log-toggle {
+      padding: 4px 11px;
+      border-radius: 8px;
+      border: var(--border);
+      background: var(--surface);
+      box-shadow: var(--shadow-sm);
+      color: var(--ink);
+      font-size: 10.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .log-toggle:hover {
+      background: var(--cream);
+    }
+
+    .log-toggle:active {
+      transform: translate(2px, 2px);
+      box-shadow: 0 0 0 var(--ink);
+    }
+
+    .log-drawer {
+      position: absolute;
+      left: 12px;
+      right: 12px;
+      bottom: 44px;
+      height: 255px;
+      z-index: 6;
+      border-radius: 13px;
+      border: 2.5px solid var(--ink);
+      background: #ffffff;
+      display: none;
+      flex-direction: column;
+      padding: 10px;
+      box-shadow: 5px 5px 0 var(--ink);
+    }
+
+    .log-drawer.open {
+      display: flex;
+    }
+
+    .log-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      font-size: 11px;
+      font-weight: 800;
+      color: var(--ink);
+    }
+
+    .log-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 6px;
+      border-radius: 8px;
+      border: 1.5px solid var(--ink);
+      background: var(--surface-alt);
+      font-family: "Cascadia Mono", "Consolas", monospace;
+      font-size: 10px;
+      line-height: 1.45;
+      color: var(--ink);
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+  </style>
+</head>
+<body>
+  <div id="shell" class="shell">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+
+    <div class="topbar">
+      <div class="brand pywebview-drag-region">
+        <span class="dot"></span>
+        <span class="brand-name">OpenGate</span>
+        <span id="adminBadge" class="badge">...</span>
+        <span id="proxyBadge" class="badge">Прокси</span>
+      </div>
+      <div class="win-btns">
+        <button class="win-btn" title="Свернуть" onclick="minimizeApp()">—</button>
+        <button class="win-btn close" title="Скрыть в трей / Закрыть" onclick="closeApp()">×</button>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button id="tabBtn-overview" class="tab-btn active" onclick="switchTab('overview')">Обзор</button>
+      <button id="tabBtn-network" class="tab-btn" onclick="switchTab('network')">Сеть и ТГ</button>
+      <button id="tabBtn-rules" class="tab-btn" onclick="switchTab('rules')">Правила</button>
+    </div>
+
+    <div id="proxyBanner" class="alert-strip proxy-warn">
+      <span id="proxyBannerText">Системный прокси Windows не отвечает</span>
+      <button class="pill-btn warn" onclick="fixSystemProxy()">Отключить</button>
+    </div>
+    <div id="errorBanner" class="alert-strip error"></div>
+    <div id="tuneInfo" class="alert-strip info"></div>
+
+    <div class="tab-viewport">
+      <!-- TAB 1: OVERVIEW -->
+      <div id="tab-overview" class="tab-panel active">
+        <div class="hero-card">
+          <div class="power-wrap">
+            <div class="power-ring"></div>
+            <button id="powerBtn" class="power-btn" onclick="toggleBypass()" title="Включить / Выключить">
+              <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
+                <line x1="12" y1="2" x2="12" y2="12"></line>
+              </svg>
+            </button>
+          </div>
+          <div id="statusText" class="status-text">Отключено</div>
+          <div class="bento-stats">
+            <div class="stat-tile">
+              <div id="uptimePill" class="stat-val">00:00</div>
+              <div class="stat-lbl">Время</div>
+            </div>
+            <div class="stat-tile">
+              <div id="tlsPill" class="stat-val">0</div>
+              <div class="stat-lbl">TLS-обходов</div>
+            </div>
+            <div class="stat-tile">
+              <div id="udpPill" class="stat-val">0</div>
+              <div class="stat-lbl">UDP-пакетов</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-head">
+          <span class="section-title">Стратегия обхода</span>
+          <button id="tuneBtn" class="pill-btn" onclick="runAutoTune()">Автоподбор</button>
+        </div>
+        <div id="strategiesGrid" class="grid-2"></div>
+
+        <div class="section-head">
+          <span class="section-title">Сервисы</span>
+        </div>
+        <div class="grid-2">
+          <div id="svc-telegram" class="svc-chip" onclick="toggleService('telegram')"><span>Telegram</span><span class="mini-switch"></span></div>
+          <div id="svc-discord" class="svc-chip" onclick="toggleService('discord')"><span>Discord</span><span class="mini-switch"></span></div>
+          <div id="svc-youtube" class="svc-chip" onclick="toggleService('youtube')"><span>YouTube</span><span class="mini-switch"></span></div>
+          <div id="svc-meta_x" class="svc-chip" onclick="toggleService('meta_x')"><span>Meta / X</span><span class="mini-switch"></span></div>
+          <div id="svc-popular" class="svc-chip" onclick="toggleService('popular')"><span>Популярные</span><span class="mini-switch"></span></div>
+          <div id="svc-dev_media" class="svc-chip" onclick="toggleService('dev_media')"><span>GitHub / Twitch</span><span class="mini-switch"></span></div>
+          <div id="svc-rf_registry" class="svc-chip wide" onclick="toggleService('rf_registry')"><span>Реестр доменов РФ</span><span class="mini-switch"></span></div>
+        </div>
+
+        <div id="overviewChips" class="status-strip"></div>
+      </div>
+
+      <!-- TAB 2: NETWORK DIAGNOSTICS & TELEGRAM -->
+      <div id="tab-network" class="tab-panel">
+        <div class="bento-card">
+          <div class="section-head">
+            <span class="section-title">DPI vs IP-блокировка</span>
+            <button id="diagBtn" class="pill-btn" onclick="runDiagnostics()">Проверить сеть</button>
+          </div>
+          <div id="diagGrid" class="grid-2">
+            <div class="diag-tile" style="grid-column: span 2;">
+              <div class="diag-name">Нажмите «Проверить сеть»</div>
+              <div class="diag-state">Покажет, что блокируется по DPI, а где провайдер режет сам IP</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bento-card">
+          <div class="section-head">
+            <span class="section-title">Telegram Desktop (WSS-мост)</span>
+            <button id="tgConnectBtn" class="pill-btn" onclick="connectTelegramDesktop()">Подключить ТГ</button>
+          </div>
+          <div id="tgProxyText" class="row-sub" style="color: var(--text);">Локальный SOCKS5 127.0.0.1:1443</div>
+          <div class="field-label">Cloudflare Worker (если на тесте выше Telegram WS: IP-блок)</div>
+          <div class="inline-form">
+            <input id="workerInput" class="glass-input" type="text" placeholder="my-tg.workers.dev" />
+            <button id="workerBtn" class="pill-btn" onclick="saveTestWorker()">Проверить</button>
+          </div>
+          <div class="inline-form" style="justify-content: space-between;">
+            <span class="row-sub">Бесплатный Worker в Cloudflare обходит IP-блок 149.154.*</span>
+            <button id="copyWorkerBtn" class="pill-btn" onclick="copyWorkerCode()">Код Worker</button>
+          </div>
+          <div class="row-sub">В Telegram Desktop: «Использовать собственный прокси» -> SOCKS5 127.0.0.1:1443</div>
+        </div>
+
+        <div class="bento-card">
+          <div class="section-head">
+            <span class="section-title">Системный прокси Windows</span>
+            <button id="fixProxyBtn" class="pill-btn warn" onclick="fixSystemProxy()">Отключить</button>
+          </div>
+          <div id="sysProxyCardText" class="row-sub" style="color: var(--text);">Проверка настроек WinINET...</div>
+        </div>
+      </div>
+
+      <!-- TAB 3: RULES & SYSTEM -->
+      <div id="tab-rules" class="tab-panel">
+        <div id="ruProtectRow" class="row-item" onclick="toggleRuProtect()">
+          <div>
+            <div>Защита сайтов РФ (.ru / банки / Госуслуги)</div>
+            <div class="row-sub">Гарантирует прямой трафик без вмешательства DPI</div>
+          </div>
+          <span class="mini-switch"></span>
+        </div>
+
+        <div id="udpRow" class="row-item" onclick="toggleUdp()">
+          <div>
+            <div>Звонки UDP (Discord / Telegram)</div>
+            <div class="row-sub">Голосовые каналы и STUN-соединения</div>
+          </div>
+          <span class="mini-switch"></span>
+        </div>
+
+        <div id="quicRow" class="row-item" onclick="toggleQuicDrop()">
+          <div>
+            <div>Drop QUIC (форсировать TCP в браузерах)</div>
+            <div class="row-sub">Полезно, если видео YouTube тормозят по UDP:443</div>
+          </div>
+          <span class="mini-switch"></span>
+        </div>
+
+        <div id="acRow" class="row-item" onclick="toggleAutoPauseAnticheat()">
+          <div>
+            <div id="acText">Защита игр (пауза при Vanguard / FACEIT)</div>
+            <div class="row-sub">Выгружает драйвер при запуске ядерных античитов</div>
+          </div>
+          <span class="mini-switch"></span>
+        </div>
+
+        <div id="trayRow" class="row-item" onclick="toggleMinimizeTray()">
+          <div>
+            <div>Сворачивать в системный трей по «×»</div>
+            <div class="row-sub">Оставляет обход работать в фоне рядом с часами</div>
+          </div>
+          <span class="mini-switch"></span>
+        </div>
+
+        <div id="autostartRow" class="row-item" onclick="toggleAutostart()">
+          <div>
+            <div>Автозапуск с Windows</div>
+            <div class="row-sub">Через Планировщик задач без окна UAC при входе</div>
+          </div>
+          <span class="mini-switch"></span>
+        </div>
+
+        <div class="bento-card">
+          <div class="section-head">
+            <span class="section-title">Свои домены и исключения игр</span>
+            <button id="saveListsBtn" class="pill-btn" onclick="saveLists()">Сохранить</button>
+          </div>
+          <div class="field-label">Свои домены (через запятую или с новой строки)</div>
+          <textarea id="customDomainsInput" class="glass-textarea" placeholder="twitch.tv, custom-site.org"></textarea>
+          <div class="field-label">Исключить процессы (не трогать их трафик)</div>
+          <textarea id="excludedProcsInput" class="glass-textarea" placeholder="steam.exe, steamwebhelper.exe, cs2.exe"></textarea>
+        </div>
+
+        <div class="inline-form" style="justify-content: space-between;">
+          <button id="regBtn" class="pill-btn" onclick="updateRegistry()">Обновить реестр РФ</button>
+          <button class="pill-btn danger" onclick="quitApp()">Полный выход</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="logDrawer" class="log-drawer">
+      <div class="log-head">
+        <span>Журнал событий</span>
+        <button class="log-toggle" onclick="clearLogs()">Очистить</button>
+      </div>
+      <div id="logBody" class="log-body"></div>
+    </div>
+
+    <div class="footer">
+      <span id="domainInfo">Доменов: —</span>
+      <button id="logBtn" class="log-toggle" onclick="toggleLogs()">Логи ▴</button>
+    </div>
+  </div>
+
+  <script>
+    let currentState = null;
+    let logsOpen = false;
+    let busy = false;
+    let workerSynced = false;
+    let listsSynced = false;
+
+    function switchTab(tabId) {
+      for (const name of ["overview", "network", "rules"]) {
+        document.getElementById(`tab-${name}`).classList.toggle("active", name === tabId);
+        document.getElementById(`tabBtn-${name}`).classList.toggle("active", name === tabId);
+      }
+    }
+
+    function formatTime(sec) {
+      const m = String(Math.floor(sec / 60)).padStart(2, "0");
+      const s = String(sec % 60).padStart(2, "0");
+      return `${m}:${s}`;
+    }
+
+    function render(state) {
+      if (!state) return;
+      currentState = state;
+
+      document.getElementById("shell").classList.toggle("active", Boolean(state.running));
+
+      const adminBadge = document.getElementById("adminBadge");
+      adminBadge.textContent = state.is_admin ? "Admin" : "Нет прав";
+      adminBadge.className = "badge " + (state.is_admin ? "ok" : "warn");
+
+      const sp = state.system_proxy || {};
+      const proxyBadge = document.getElementById("proxyBadge");
+      const proxyBanner = document.getElementById("proxyBanner");
+      const proxyBannerText = document.getElementById("proxyBannerText");
+      const sysProxyCard = document.getElementById("sysProxyCardText");
+      const fixProxyBtn = document.getElementById("fixProxyBtn");
+
+      if (sp.enabled && sp.local_alive === false) {
+        proxyBadge.textContent = "Прокси битый";
+        proxyBadge.className = "badge warn";
+        proxyBannerText.textContent = `Битый прокси Windows (${sp.server}) — может ломать Steam и браузеры`;
+        proxyBanner.classList.add("visible");
+        sysProxyCard.textContent = `Включён, но порт ${sp.server} не отвечает (ломает Steam/WinINET)`;
+        fixProxyBtn.disabled = false;
+      } else if (sp.enabled) {
+        proxyBadge.textContent = "Прокси ВКЛ";
+        proxyBadge.className = "badge";
+        proxyBanner.classList.remove("visible");
+        sysProxyCard.textContent = `Активен системный прокси: ${sp.server || "задан"}`;
+        fixProxyBtn.disabled = false;
+      } else {
+        proxyBadge.textContent = "Прокси ОК";
+        proxyBadge.className = "badge ok";
+        proxyBanner.classList.remove("visible");
+        sysProxyCard.textContent = "Системный прокси Windows отключён (прямое подключение)";
+        fixProxyBtn.disabled = true;
+      }
+
+      document.getElementById("statusText").textContent = state.running ? "Обход активен" : "Отключено";
+      document.getElementById("uptimePill").textContent = formatTime((state.stats && state.stats.uptime_sec) || 0);
+      document.getElementById("tlsPill").textContent = String((state.stats && state.stats.tls) || 0);
+      document.getElementById("udpPill").textContent = String((state.stats && state.stats.udp) || 0);
+      document.getElementById("domainInfo").textContent = `Доменов: ${state.domain_count || 0}`;
+
+      const errEl = document.getElementById("errorBanner");
+      if (state.last_error) {
+        errEl.textContent = state.last_error;
+        errEl.classList.add("visible");
+      } else {
+        errEl.classList.remove("visible");
+      }
+
+      const tuneInfo = document.getElementById("tuneInfo");
+      const tuneBtn = document.getElementById("tuneBtn");
+      const regBtn = document.getElementById("regBtn");
+      tuneBtn.disabled = Boolean(state.autotuning);
+      regBtn.disabled = Boolean(state.autotuning);
+      tuneBtn.textContent = state.autotuning ? "Подбор..." : "Автоподбор";
+      if (state.last_autotune) {
+        tuneInfo.textContent = state.last_autotune;
+        tuneInfo.classList.add("visible");
+      } else {
+        tuneInfo.classList.remove("visible");
+      }
+
+      const grid = document.getElementById("strategiesGrid");
+      grid.innerHTML = "";
+      for (const item of state.strategies || []) {
+        const btn = document.createElement("button");
+        btn.className = "strat-card" + (item.id === state.strategy ? " selected" : "");
+        btn.onclick = () => selectStrategy(item.id);
+        const t = document.createElement("div");
+        t.className = "strat-title";
+        t.textContent = item.title;
+        const s = document.createElement("div");
+        s.className = "strat-sub";
+        s.textContent = item.subtitle;
+        btn.appendChild(t);
+        btn.appendChild(s);
+        grid.appendChild(btn);
+      }
+
+      for (const key of ["telegram", "discord", "youtube", "meta_x", "popular", "dev_media", "rf_registry"]) {
+        const el = document.getElementById(`svc-${key}`);
+        if (el) el.classList.toggle("on", Boolean(state.services && state.services[key]));
+      }
+
+      const tg = state.tg_proxy || {};
+      const tgText = document.getElementById("tgProxyText");
+      const tgBtn = document.getElementById("tgConnectBtn");
+      if (tg.enabled) {
+        tgText.textContent = `WSS-мост активен: 127.0.0.1:${tg.port} (WS-сессий: ${tg.ws_relayed || 0})`;
+        tgBtn.textContent = "Открыть в ТГ";
+      } else {
+        tgText.textContent = "Локальный SOCKS5 127.0.0.1:1443 (запустится со стартом обхода)";
+        tgBtn.textContent = "Подключить ТГ";
+      }
+
+      const ac = state.anticheat || {};
+      const acFound = [...(ac.strict || []), ...(ac.advisory || [])];
+      document.getElementById("acText").textContent = acFound.length
+        ? `Античит: ${acFound.join(", ")}`
+        : "Защита игр (пауза при Vanguard / FACEIT)";
+
+      document.getElementById("ruProtectRow").classList.toggle("on", Boolean(state.ru_bypass_protect));
+      document.getElementById("udpRow").classList.toggle("on", Boolean(state.udp_enabled));
+      document.getElementById("quicRow").classList.toggle("on", Boolean(state.quic_drop));
+      document.getElementById("acRow").classList.toggle("on", Boolean(ac.auto_pause));
+      document.getElementById("trayRow").classList.toggle("on", Boolean(state.minimize_to_tray));
+      document.getElementById("autostartRow").classList.toggle("on", Boolean(state.autostart));
+
+      // Overview status chips
+      const chipsWrap = document.getElementById("overviewChips");
+      chipsWrap.innerHTML = "";
+      const chipSpecs = [
+        { text: state.ru_bypass_protect ? "РФ-сайты: защищены" : "РФ-защита: выкл", cls: state.ru_bypass_protect ? "ok" : "" },
+        { text: state.quic_drop ? "QUIC: Drop (TCP)" : "QUIC: Fake", cls: "" },
+        { text: tg.enabled ? `TG :${tg.port}` : "TG-мост: ожидание", cls: tg.enabled ? "ok" : "" },
+        { text: acFound.length ? `Античит: ${acFound[0]}` : "Игры: безопасно", cls: acFound.length ? "warn" : "ok" },
+      ];
+      for (const c of chipSpecs) {
+        const span = document.createElement("span");
+        span.className = "chip-tag " + c.cls;
+        span.textContent = c.text;
+        chipsWrap.appendChild(span);
+      }
+
+      // Render diagnostics cards safely without innerHTML on dynamic fields
+      if (state.diagnostics && Array.isArray(state.diagnostics.items)) {
+        const diagGrid = document.getElementById("diagGrid");
+        diagGrid.innerHTML = "";
+        for (const item of state.diagnostics.items) {
+          const tile = document.createElement("div");
+          tile.className = `diag-tile ${item.status || ""}`;
+          tile.title = item.detail || "";
+          const nameEl = document.createElement("div");
+          nameEl.className = "diag-name";
+          nameEl.textContent = item.title || item.key;
+          const stEl = document.createElement("div");
+          stEl.className = "diag-state";
+          stEl.textContent = item.label || item.status;
+          tile.appendChild(nameEl);
+          tile.appendChild(stEl);
+          diagGrid.appendChild(tile);
+        }
+      }
+
+      if (!workerSynced) {
+        document.getElementById("workerInput").value = state.tg_ws_worker || "";
+        workerSynced = true;
+      }
+      if (!listsSynced) {
+        document.getElementById("customDomainsInput").value = (state.custom_domains || []).join(", ");
+        document.getElementById("excludedProcsInput").value = (state.excluded_processes || []).join(", ");
+        listsSynced = true;
+      }
+
+      const logBody = document.getElementById("logBody");
+      logBody.textContent = (state.logs || []).join("\n");
+      if (logsOpen) logBody.scrollTop = logBody.scrollHeight;
+    }
+
+    async function refreshState() {
+      if (!window.pywebview || !window.pywebview.api) return;
+      try {
+        render(await window.pywebview.api.get_state());
+      } catch (_) {}
+    }
+
+    async function toggleBypass() {
+      if (busy || !window.pywebview || !window.pywebview.api) return;
+      busy = true;
+      const statusEl = document.getElementById("statusText");
+      statusEl.textContent = currentState && currentState.running ? "Остановка..." : "Запуск...";
+      try {
+        const state = currentState && currentState.running
+          ? await window.pywebview.api.stop()
+          : await window.pywebview.api.start();
+        render(state);
+      } catch (err) {
+        const errEl = document.getElementById("errorBanner");
+        errEl.textContent = String(err || "Ошибка запуска");
+        errEl.classList.add("visible");
+        statusEl.textContent = "Ошибка";
+      } finally {
+        busy = false;
+      }
+    }
+
+    async function selectStrategy(id) {
+      if (window.pywebview?.api) render(await window.pywebview.api.set_strategy(id));
+    }
+
+    async function toggleService(name) {
+      if (!currentState || !window.pywebview?.api) return;
+      const next = { ...(currentState.services || {}) };
+      next[name] = !next[name];
+      if (!Object.values(next).some(Boolean)) return;
+      render(await window.pywebview.api.set_services(next));
+    }
+
+    async function toggleRuProtect() {
+      if (currentState && window.pywebview?.api) {
+        render(await window.pywebview.api.set_ru_bypass_protect(!currentState.ru_bypass_protect));
+      }
+    }
+
+    async function toggleUdp() {
+      if (currentState && window.pywebview?.api) {
+        render(await window.pywebview.api.set_udp(!currentState.udp_enabled));
+      }
+    }
+
+    async function toggleQuicDrop() {
+      if (currentState && window.pywebview?.api) {
+        render(await window.pywebview.api.set_quic_drop(!currentState.quic_drop));
+      }
+    }
+
+    async function toggleAutoPauseAnticheat() {
+      if (currentState && window.pywebview?.api) {
+        const cur = Boolean(currentState.anticheat && currentState.anticheat.auto_pause);
+        render(await window.pywebview.api.set_anticheat_auto_pause(!cur));
+      }
+    }
+
+    async function toggleMinimizeTray() {
+      if (currentState && window.pywebview?.api) {
+        render(await window.pywebview.api.set_minimize_to_tray(!currentState.minimize_to_tray));
+      }
+    }
+
+    async function toggleAutostart() {
+      if (currentState && window.pywebview?.api) {
+        render(await window.pywebview.api.set_autostart(!currentState.autostart));
+      }
+    }
+
+    async function runDiagnostics() {
+      if (busy || !window.pywebview?.api) return;
+      busy = true;
+      const btn = document.getElementById("diagBtn");
+      btn.disabled = true;
+      btn.textContent = "Тест...";
+      try {
+        render(await window.pywebview.api.run_diagnostics());
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Проверить сеть";
+        busy = false;
+      }
+    }
+
+    async function fixSystemProxy() {
+      if (!window.pywebview?.api) return;
+      render(await window.pywebview.api.fix_system_proxy());
+    }
+
+    async function saveTestWorker() {
+      if (busy || !window.pywebview?.api) return;
+      busy = true;
+      const btn = document.getElementById("workerBtn");
+      btn.disabled = true;
+      btn.textContent = "Тест...";
+      try {
+        const val = document.getElementById("workerInput").value || "";
+        workerSynced = false;
+        render(await window.pywebview.api.test_tg_worker(val));
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Проверить";
+        busy = false;
+      }
+    }
+
+    const WORKER_SNIPPET = `export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+    const host = url.pathname.split("/").filter(Boolean)[0] || "";
+    if (!host.endsWith(".web.telegram.org")) {
+      return new Response("OpenGate TG relay", { status: 403 });
+    }
+    if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket") {
+      return new Response("Expected WebSocket", { status: 426 });
+    }
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    const up = await fetch("https://" + host + "/apiws", {
+      headers: {
+        Upgrade: "websocket",
+        Connection: "Upgrade",
+        Origin: "https://web.telegram.org",
+        "Sec-WebSocket-Protocol": "binary",
+      },
+    });
+    const upstream = up.webSocket;
+    if (!upstream) {
+      server.close(1011, "Upstream failed");
+      return new Response("Upstream failed", { status: 502 });
+    }
+    upstream.accept();
+    server.addEventListener("message", (e) => { try { upstream.send(e.data); } catch {} });
+    upstream.addEventListener("message", (e) => { try { server.send(e.data); } catch {} });
+    server.addEventListener("close", () => { try { upstream.close(); } catch {} });
+    upstream.addEventListener("close", () => { try { server.close(); } catch {} });
+    return new Response(null, {
+      status: 101,
+      webSocket: client,
+      headers: { "Sec-WebSocket-Protocol": "binary" },
+    });
+  }
+};`;
+
+    async function copyWorkerCode() {
+      const btn = document.getElementById("copyWorkerBtn");
+      try {
+        await navigator.clipboard.writeText(WORKER_SNIPPET);
+        btn.textContent = "Скопировано";
+        const info = document.getElementById("tuneInfo");
+        info.textContent = "Код скопирован: вставьте в dash.cloudflare.com -> Workers & Pages и введите адрес *.workers.dev";
+        info.classList.add("visible");
+        setTimeout(() => { btn.textContent = "Код Worker"; }, 2000);
+      } catch (_) {}
+    }
+
+    function _parseListText(raw) {
+      return (raw || "")
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+
+    async function saveLists() {
+      if (!window.pywebview?.api) return;
+      const doms = _parseListText(document.getElementById("customDomainsInput").value);
+      const procs = _parseListText(document.getElementById("excludedProcsInput").value);
+      listsSynced = false;
+      await window.pywebview.api.set_custom_domains(doms);
+      render(await window.pywebview.api.set_excluded_processes(procs));
+    }
+
+    async function runAutoTune() {
+      if (busy || !window.pywebview?.api) return;
+      busy = true;
+      try {
+        render(await window.pywebview.api.auto_tune());
+      } finally {
+        busy = false;
+      }
+    }
+
+    async function updateRegistry() {
+      if (busy || !window.pywebview?.api) return;
+      busy = true;
+      try {
+        render(await window.pywebview.api.update_registry());
+      } finally {
+        busy = false;
+      }
+    }
+
+    async function connectTelegramDesktop() {
+      if (window.pywebview?.api) render(await window.pywebview.api.open_telegram_proxy());
+    }
+
+    async function clearLogs() {
+      if (window.pywebview?.api) render(await window.pywebview.api.clear_logs());
+    }
+
+    function toggleLogs() {
+      logsOpen = !logsOpen;
+      document.getElementById("logDrawer").classList.toggle("open", logsOpen);
+      document.getElementById("logBtn").textContent = logsOpen ? "Логи ▾" : "Логи ▴";
+      if (logsOpen) {
+        const b = document.getElementById("logBody");
+        b.scrollTop = b.scrollHeight;
+      }
+    }
+
+    function minimizeApp() { window.pywebview?.api?.minimize(); }
+    function closeApp() { window.pywebview?.api?.close(); }
+    function quitApp() { window.pywebview?.api?.quit_app(); }
+
+    window.addEventListener("pywebviewready", () => {
+      refreshState();
+      setInterval(refreshState, 1000);
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,70 @@
+"""Auto-TTL estimator based on inbound TCP SYN-ACK TTL values (like zapret --dpi-desync-autottl)."""
+
+from __future__ import annotations
+
+import threading
+from typing import Any
+
+_STANDARD_INITIAL_TTLS = (64, 128, 255)
+
+
+def estimate_hop_distance(observed_ttl: int) -> int:
+    """Infer hop count from an inbound packet's TTL assuming standard initial TTLs (64/128/255)."""
+    ttl = max(1, min(255, int(observed_ttl)))
+    for base in _STANDARD_INITIAL_TTLS:
+        if ttl <= base:
+            return max(1, base - ttl)
+    return 1
+
+
+class AutoTTLTracker:
+    """Thread-safe cache mapping remote server IP -> inferred hop distance & decoy TTL."""
+
+    def __init__(self, *, delta: int = 3, min_ttl: int = 2, max_ttl: int = 12, fallback_ttl: int = 4) -> None:
+        self.delta = delta
+        self.min_ttl = min_ttl
+        self.max_ttl = max_ttl
+        self.fallback_ttl = fallback_ttl
+        self._hops_by_ip: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def observe_inbound_syn_ack(self, packet: Any) -> int | None:
+        """Record hop estimate if ``packet`` is an inbound TCP SYN-ACK. Returns decoy TTL or None."""
+        if getattr(packet, "is_outbound", True) or getattr(packet, "tcp", None) is None:
+            return None
+
+        raw = bytes(packet.raw)
+        if len(raw) < 40:
+            return None
+
+        ip_ver = raw[0] >> 4
+        if ip_ver == 4:
+            ttl = raw[8]
+        elif ip_ver == 6:
+            ttl = raw[7]
+        else:
+            return None
+
+        src_addr = str(getattr(packet, "src_addr", "") or "")
+        if not src_addr:
+            return None
+
+        hops = estimate_hop_distance(ttl)
+        with self._lock:
+            self._hops_by_ip[src_addr] = hops
+        return self._compute_decoy_ttl(hops)
+
+    def get_decoy_ttl(self, dst_addr: str) -> int:
+        """Return calculated decoy TTL for ``dst_addr`` or ``fallback_ttl`` if unknown."""
+        with self._lock:
+            hops = self._hops_by_ip.get(str(dst_addr))
+        if hops is None:
+            return self.fallback_ttl
+        return self._compute_decoy_ttl(hops)
+
+    def _compute_decoy_ttl(self, hops: int) -> int:
+        # Target slightly before server (hops - delta) so ISP DPI sees it but server does not
+        candidate = hops - self.delta
+        if candidate < self.min_ttl:
+            candidate = max(self.min_ttl, hops - 1)
+        return max(self.min_ttl, min(self.max_ttl, candidate))

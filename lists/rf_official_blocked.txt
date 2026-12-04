@@ -1,0 +1,58 @@
+# Официально заблокированные / ограниченные в РФ сервисы и ресурсы (РКН / суды / Генпрокуратура)
+# Исключены сервисы с серверной геоблокировкой (ChatGPT/OpenAI, Google Gemini, Claude, Spotify и др.).
+
+# Мессенджеры и звонки
+viber.com
+viber.me
+signal.org
+whispersystems.org
+whatsapp.com
+whatsapp.net
+
+# Музыка, соцсети, блоги, медиаплатформы, творчество
+soundcloud.com
+sndcdn.com
+linkedin.com
+licdn.com
+patreon.com
+patreonusercontent.com
+medium.com
+substack.com
+deviantart.com
+pixiv.net
+archiveofourown.org
+ao3.org
+ficbook.net
+archive.org
+chess.com
+lichess.org
+speedtest.net
+ooklaserver.net
+
+# Инструменты приватности
+torproject.org
+proton.me
+protonmail.com
+protonvpn.com
+
+# Крупные медиа и ресурсы из реестра РКН
+bbc.com
+bbc.co.uk
+dw.com
+meduza.io
+svoboda.org
+novayagazeta.eu
+theins.ru
+moscowtimes.ru
+rutracker.org
+rutracker.cc
+nnmclub.to
+rutor.info
+flibusta.is
+rezka.ag
+hdrezka.ag
+
+# Инфраструктурные домены (ECH / CDN)
+cloudflare-ech.com
+encryptedsni.com
+cloudfront.net
