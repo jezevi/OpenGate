@@ -170,18 +170,22 @@ class WindowsTrayIcon:
         self,
         *,
         icon_path: Path | None,
+        active_icon_path: Path | None = None,
         on_show: Callable[[], None],
         on_toggle: Callable[[], None],
         on_exit: Callable[[], None],
         is_running: Callable[[], bool],
     ) -> None:
         self._icon_path = icon_path
+        self._active_icon_path = active_icon_path
         self._on_show = on_show
         self._on_toggle = on_toggle
         self._on_exit = on_exit
         self._is_running = is_running
         self._hwnd: int | None = None
         self._hicon: int | None = None
+        self._hicon_active: int | None = None
+        self._last_running: bool | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
         self._stopped = False
@@ -200,9 +204,20 @@ class WindowsTrayIcon:
     def update_tooltip(self, running: bool) -> None:
         if sys.platform != "win32" or not self._hwnd or self._nid is None:
             return
+        state_bool = bool(running)
+        if self._last_running is state_bool:
+            return
+        self._last_running = state_bool
         try:
-            tip = "OpenGate — Обход активен" if running else "OpenGate — Отключено"
-            self._nid.uFlags = _NIF_TIP
+            tip = "OpenGate — Обход активен" if state_bool else "OpenGate — Отключено"
+            flags = _NIF_TIP
+            if state_bool and self._hicon_active:
+                self._nid.hIcon = self._hicon_active
+                flags |= _NIF_ICON
+            elif self._hicon:
+                self._nid.hIcon = self._hicon
+                flags |= _NIF_ICON
+            self._nid.uFlags = flags
             self._nid.szTip = tip[:127]
             ctypes.windll.shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(self._nid))
         except Exception:
@@ -312,19 +327,26 @@ class WindowsTrayIcon:
             return
         self._hwnd = hwnd
 
-        hicon = None
-        if self._icon_path is not None and self._icon_path.is_file():
-            hicon = user32.LoadImageW(
+        cx_sm = int(user32.GetSystemMetrics(49)) or 16
+        cy_sm = int(user32.GetSystemMetrics(50)) or 16
+
+        def _load_tray_icon(path: Path | None) -> int | None:
+            if path is None or not path.is_file():
+                return None
+            return user32.LoadImageW(
                 None,
-                str(self._icon_path),
+                str(path),
                 _IMAGE_ICON,
-                0,
-                0,
-                _LR_LOADFROMFILE | _LR_DEFAULTSIZE,
+                cx_sm,
+                cy_sm,
+                _LR_LOADFROMFILE,
             )
+
+        hicon = _load_tray_icon(self._icon_path)
         if not hicon:
             hicon = user32.LoadIconW(None, _IDI_APPLICATION)
         self._hicon = hicon
+        self._hicon_active = _load_tray_icon(self._active_icon_path) or hicon
 
         nid = _NOTIFYICONDATAW()
         nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)

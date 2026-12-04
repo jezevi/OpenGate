@@ -179,8 +179,8 @@ class DesktopBridge:
                 pass
 
 
-def _apply_win11_rounded_frame(window: Any) -> None:
-    """Apply native Windows 11 DWM rounded corners and crisp ink border."""
+def _apply_win11_rounded_frame(window: Any, icon_path: Path | None = None) -> None:
+    """Apply native Windows 11 DWM rounded corners, ink border, and taskbar icons."""
     if sys.platform != "win32":
         return
     try:
@@ -188,6 +188,14 @@ def _apply_win11_rounded_frame(window: Any) -> None:
         dwmapi = ctypes.windll.dwmapi
         dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(ctypes.c_int(2)), 4)
         dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(ctypes.c_int(0x00111111)), 4)
+        if icon_path is not None and icon_path.is_file():
+            user32 = ctypes.windll.user32
+            hicon_sm = user32.LoadImageW(None, str(icon_path), 1, 16, 16, 0x00000010)
+            hicon_lg = user32.LoadImageW(None, str(icon_path), 1, 48, 48, 0x00000010)
+            if hicon_sm:
+                user32.SendMessageW(hwnd, 0x0080, 0, hicon_sm)
+            if hicon_lg:
+                user32.SendMessageW(hwnd, 0x0080, 1, hicon_lg)
     except Exception:
         pass
 
@@ -223,8 +231,10 @@ def run_gui() -> int:
             easy_drag=False,
         )
         icon_file = ui_index.parent / "opengate.ico"
+        active_icon_file = ui_index.parent / "opengate_active.ico"
         tray = WindowsTrayIcon(
             icon_path=icon_file,
+            active_icon_path=active_icon_file,
             on_show=bridge.show_window,
             on_toggle=bridge.toggle_running,
             on_exit=bridge.quit_app,
@@ -234,7 +244,7 @@ def run_gui() -> int:
         bridge.attach_window(window, tray=tray)
 
         def on_shown() -> None:
-            _apply_win11_rounded_frame(window)
+            _apply_win11_rounded_frame(window, icon_path=icon_file)
 
         def on_closed() -> None:
             bridge.quit_app()
