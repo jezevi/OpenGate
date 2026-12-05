@@ -48,6 +48,7 @@ CANDIDATE_PROFILES: tuple[CandidateProfile, ...] = (
         name="ALT2 (bad_seq + seqovl=681)",
         strategy="zapret_alt2",
         patch={
+            "autottl_delta": 2,
             "zapret_alt2": {"fake_method": "bad_seq", "seqovl": 681, "repeats": 8, "disorder": False},
             "udp": {"quic_mode": "fake"},
         },
@@ -61,19 +62,49 @@ CANDIDATE_PROFILES: tuple[CandidateProfile, ...] = (
         },
     ),
     CandidateProfile(
-        name="Fake + Split (Auto-TTL + Disorder)",
+        name="Fake + Split (Auto-TTL-2 + Disorder)",
         strategy="fake_split",
         patch={
-            "fake": {"fake_method": "auto_ttl"},
+            "autottl_delta": 2,
+            "fake": {"fake_sni": "www.google.com", "fake_method": "auto_ttl", "repeats": 4, "ack_offset": -66000},
             "split": {"split_offset_in_sni": 1, "disorder": True, "multisplit": True},
             "udp": {"quic_mode": "drop"},
         },
     ),
     CandidateProfile(
-        name="ALT2 (Auto-TTL + seqovl=681)",
+        name="Fake + Split (Auto-TTL-1 + Disorder)",
+        strategy="fake_split",
+        patch={
+            "autottl_delta": 1,
+            "fake": {"fake_sni": "www.google.com", "fake_method": "auto_ttl", "repeats": 6, "ack_offset": -66000},
+            "split": {"split_offset_in_sni": 1, "disorder": True, "multisplit": True},
+            "udp": {"quic_mode": "drop"},
+        },
+    ),
+    CandidateProfile(
+        name="ALT2 (Auto-TTL-1 + seqovl=681)",
         strategy="zapret_alt2",
         patch={
-            "zapret_alt2": {"fake_method": "auto_ttl", "seqovl": 681, "repeats": 4, "disorder": False},
+            "autottl_delta": 1,
+            "zapret_alt2": {"fake_method": "auto_ttl", "seqovl": 681, "repeats": 6, "disorder": False},
+            "udp": {"quic_mode": "drop"},
+        },
+    ),
+    CandidateProfile(
+        name="Fake + Split (TTL=6 + Disorder)",
+        strategy="fake_split",
+        patch={
+            "fake": {"fake_sni": "www.google.com", "fake_method": "low_ttl", "fake_ttl": 6, "repeats": 6},
+            "split": {"split_offset_in_sni": 1, "disorder": True, "multisplit": True},
+            "udp": {"quic_mode": "drop"},
+        },
+    ),
+    CandidateProfile(
+        name="Fake + Split (bad_seq мягкий + Disorder)",
+        strategy="fake_split",
+        patch={
+            "fake": {"fake_sni": "www.google.com", "fake_method": "bad_seq", "seq_offset": -10000, "ack_offset": 0, "repeats": 6},
+            "split": {"split_offset_in_sni": 1, "disorder": True, "multisplit": True},
             "udp": {"quic_mode": "drop"},
         },
     ),
@@ -89,7 +120,7 @@ CANDIDATE_PROFILES: tuple[CandidateProfile, ...] = (
         name="Fake + Split (bad_checksum + Disorder)",
         strategy="fake_split",
         patch={
-            "fake": {"fake_method": "bad_checksum"},
+            "fake": {"fake_sni": "www.google.com", "fake_method": "bad_checksum", "repeats": 4},
             "split": {"split_offset_in_sni": 1, "disorder": True, "multisplit": True},
             "udp": {"quic_mode": "drop"},
         },
@@ -219,7 +250,7 @@ def run_autotune(
         cand_raw["target_domains"] = probe_domains
         tmp_cfg = _build_probe_config(cand_raw)
         patterns = core_main.load_patterns(tmp_cfg.bin_dir)
-        autottl = AutoTTLTracker(fallback_ttl=tmp_cfg.fake_ttl)
+        autottl = AutoTTLTracker(delta=tmp_cfg.autottl_delta, fallback_ttl=tmp_cfg.fake_ttl)
         target_matcher = DomainMatcher(tmp_cfg.target_domains)
         zero_matcher = DomainMatcher(tmp_cfg.google_zero_ip_id_domains)
         tg_matcher = IpCidrMatcher(tmp_cfg.telegram_cidrs)
@@ -436,6 +467,9 @@ def _build_probe_config(raw: dict[str, Any]) -> core_main.AppConfig:
         process_cache_ttl_sec=60.0,
         log_level="INFO",
         log_file="",
+        fake_repeats=max(1, int(fake_cfg.get("repeats", 4))),
+        fake_ack_offset=int(fake_cfg.get("ack_offset", -66_000)),
+        autottl_delta=max(1, min(5, int(raw.get("autottl_delta", fake_cfg.get("autottl_delta", 2))))),
     )
 
 

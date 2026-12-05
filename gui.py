@@ -125,6 +125,9 @@ class DesktopBridge:
     def test_tg_worker(self, worker_host: str) -> dict[str, Any]:
         return self._with_bridge_state(self._engine.test_tg_worker(worker_host))
 
+    def set_tg_ws_enabled(self, enabled: bool) -> dict[str, Any]:
+        return self._with_bridge_state(self._engine.update_settings(tg_ws_enabled=enabled))
+
     def clear_logs(self) -> dict[str, Any]:
         return self._with_bridge_state(self._engine.clear_logs())
 

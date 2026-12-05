@@ -24,6 +24,7 @@ from sniffer import (
     extract_http_host,
     is_discord_voice_or_stun,
     is_quic_initial,
+    looks_like_tls_record,
     matches_target_domain,
     parse_client_hello,
 )
@@ -173,6 +174,9 @@ class AppConfig:
     ru_bypass_protect: bool = True
     excluded_processes: tuple[str, ...] = DEFAULT_EXCLUDED_PROCESSES
     tg_ws_worker: str = ""
+    fake_repeats: int = 4
+    fake_ack_offset: int = DEFAULT_BAD_ACK_OFFSET
+    autottl_delta: int = 2
 
 
 GEO_BLOCKED_DOMAINS: frozenset[str] = frozenset(
@@ -326,6 +330,9 @@ def load_config(config_path: Path) -> AppConfig:
         ru_bypass_protect=bool(raw.get("ru_bypass_protect", True)),
         excluded_processes=tuple(merged_excl),
         tg_ws_worker=str(raw.get("tg_ws_worker", "")).strip(),
+        fake_repeats=max(1, int(fake_cfg.get("repeats", 4))),
+        fake_ack_offset=int(fake_cfg.get("ack_offset", DEFAULT_BAD_ACK_OFFSET)),
+        autottl_delta=max(1, min(5, int(raw.get("autottl_delta", fake_cfg.get("autottl_delta", 2))))),
     )
 
 
@@ -752,6 +759,8 @@ def _handle_tcp_packet(
 
     if sni_info is not None:
         target_host = sni_info.hostname
+        if flow_tracker is not None:
+            flow_tracker.mark_tls_flow(int(packet.tcp.src_port), dst_addr, int(packet.tcp.dst_port))
         if (config.ru_bypass_protect and is_protected_ru_domain(target_host)) or (
             not is_target(target_host) and not is_telegram_dc
         ):
@@ -768,6 +777,8 @@ def _handle_tcp_packet(
         ip_id_zero = is_zero_id(target_host)
         session_id = sni_info.session_id
     elif truncated_match:
+        if flow_tracker is not None:
+            flow_tracker.mark_tls_flow(int(packet.tcp.src_port), dst_addr, int(packet.tcp.dst_port))
         allowed_trunc = (
             is_telegram_dc
             or _TRUNCATED_ALLOWED_MATCHER.matches(dst_addr)
@@ -787,15 +798,23 @@ def _handle_tcp_packet(
         and (is_target(http_host) or is_telegram_dc)
     ):
         if flow_tracker is not None:
+            flow_tracker.mark_tls_flow(int(packet.tcp.src_port), dst_addr, int(packet.tcp.dst_port))
             flow_tracker.remember_target_ip(dst_addr)
         target_host = http_host
         ip_id_zero = is_zero_id(target_host)
         session_id = b""
     elif is_telegram_dc:
-        # Obfuscated MTProto or fake-TLS without SNI to a Telegram DC IP:
-        # desync only the first 2 payload packets of each TCP flow.
+        # Never inject decoy ClientHellos into an established TLS stream (e.g. kws*.web.telegram.org).
+        src_p = int(packet.tcp.src_port)
+        dst_p = int(packet.tcp.dst_port)
         ft = flow_tracker or FlowTracker()
-        if not ft.should_desync_non_tls(int(packet.tcp.src_port), dst_addr, int(packet.tcp.dst_port), max_packets=2):
+        if looks_like_tls_record(payload) or ft.is_tls_flow(src_p, dst_addr, dst_p):
+            ft.mark_tls_flow(src_p, dst_addr, dst_p)
+            win_divert.send(packet, recalculate_checksum=False)
+            return "passthrough"
+        # Obfuscated MTProto without TLS wrapper to a Telegram DC IP:
+        # desync only the first 2 payload packets of each non-TLS TCP flow.
+        if not ft.should_desync_non_tls(src_p, dst_addr, dst_p, max_packets=2):
             win_divert.send(packet, recalculate_checksum=False)
             return "passthrough"
         mtproto_match = True
@@ -902,7 +921,9 @@ def _handle_tcp_packet(
                 fake_sni=config.fake_sni,
                 fake_method=config.fake_method,
                 seq_offset=config.seq_offset,
+                ack_offset=config.fake_ack_offset,
                 fake_ttl=resolved_fake_ttl,
+                repeats=config.fake_repeats,
                 session_id=session_id,
                 ip_id_zero=ip_id_zero,
                 fake_tls_pattern=patterns.tls_google,
@@ -920,7 +941,7 @@ def _handle_tcp_packet(
             )
             logger.info(
                 "%s=%s matched (%s:%s -> %s:%s, payload=%dB) | strategy=fake_split | "
-                "fake_sni=%s method=%s ttl=%s | split_pos=%d disorder=%s segments=%d sizes=%s",
+                "fake_sni=%s method=%s ttl=%s x%d | split_pos=%d disorder=%s segments=%d sizes=%s",
                 "HTTP" if http_host else "SNI",
                 target_host,
                 packet.src_addr,
@@ -931,6 +952,7 @@ def _handle_tcp_packet(
                 fake_res.fake_sni,
                 fake_res.fake_method,
                 fake_res.fake_ttl,
+                fake_res.repeats,
                 split_res.split_pos,
                 split_res.disordered,
                 len(split_res.segment_sizes),
@@ -944,7 +966,9 @@ def _handle_tcp_packet(
             fake_sni=config.fake_sni,
             fake_method=config.fake_method,
             seq_offset=config.seq_offset,
+            ack_offset=config.fake_ack_offset,
             fake_ttl=resolved_fake_ttl,
+            repeats=config.fake_repeats,
             session_id=session_id,
             ip_id_zero=ip_id_zero,
             fake_tls_pattern=patterns.tls_google,
@@ -1012,7 +1036,7 @@ def run_proxy(
         )
 
     active_patterns = patterns if patterns is not None else load_patterns(config.bin_dir, logger)
-    autottl = AutoTTLTracker(fallback_ttl=config.fake_ttl)
+    autottl = AutoTTLTracker(delta=config.autottl_delta, fallback_ttl=config.fake_ttl)
     target_matcher = DomainMatcher(config.target_domains)
     zero_ip_matcher = DomainMatcher(config.google_zero_ip_id_domains)
     telegram_ip_matcher = IpCidrMatcher(config.telegram_cidrs)

@@ -20,8 +20,8 @@ def estimate_hop_distance(observed_ttl: int) -> int:
 class AutoTTLTracker:
     """Thread-safe cache mapping remote server IP -> inferred hop distance & decoy TTL."""
 
-    def __init__(self, *, delta: int = 3, min_ttl: int = 2, max_ttl: int = 12, fallback_ttl: int = 4) -> None:
-        self.delta = delta
+    def __init__(self, *, delta: int = 2, min_ttl: int = 2, max_ttl: int = 12, fallback_ttl: int = 4) -> None:
+        self.delta = max(1, int(delta))
         self.min_ttl = min_ttl
         self.max_ttl = max_ttl
         self.fallback_ttl = fallback_ttl

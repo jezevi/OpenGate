@@ -277,7 +277,7 @@ class BypassEngine:
         self._passthrough = 0
         self._cached_domain_count: int | None = None
         self._tg_bridge = TelegramWsBridge(
-            port=1443,
+            port=1445,
             logger=self._logger,
             worker_getter=self._get_tg_worker_from_config,
         )
@@ -324,11 +324,24 @@ class BypassEngine:
             ("ru_bypass_protect", True),
             ("custom_domains", []),
             ("excluded_processes", list(core_main.DEFAULT_EXCLUDED_PROCESSES)),
+            ("tg_ws_enabled", True),
             ("tg_ws_worker", ""),
             ("minimize_to_tray", True),
+            ("autottl_delta", 2),
         ):
             if key not in raw:
                 raw[key] = val
+                dirty = True
+        fake_sec = raw.get("fake")
+        if isinstance(fake_sec, dict):
+            if str(fake_sec.get("fake_sni", "")).strip().lower() == "tracker.gg":
+                fake_sec["fake_sni"] = "www.google.com"
+                dirty = True
+            if "repeats" not in fake_sec:
+                fake_sec["repeats"] = 4
+                dirty = True
+            if "ack_offset" not in fake_sec:
+                fake_sec["ack_offset"] = -66000
                 dirty = True
         if dirty:
             raw["services"] = cur
@@ -388,6 +401,7 @@ class BypassEngine:
                 "autotuning": self._autotuning,
                 "last_autotune": self._last_autotune,
                 "tg_proxy": self._tg_bridge.stats(),
+                "tg_ws_enabled": bool(raw.get("tg_ws_enabled", True)),
                 "tg_ws_worker": _normalize_worker_host(str(raw.get("tg_ws_worker", "") or "")),
                 "ru_bypass_protect": bool(raw.get("ru_bypass_protect", True)),
                 "custom_domains": list(raw.get("custom_domains", [])),
@@ -424,6 +438,7 @@ class BypassEngine:
         ru_bypass_protect: bool | None = None,
         custom_domains: list[str] | tuple[str, ...] | None = None,
         excluded_processes: list[str] | tuple[str, ...] | None = None,
+        tg_ws_enabled: bool | None = None,
         tg_ws_worker: str | None = None,
         minimize_to_tray: bool | None = None,
     ) -> dict[str, Any]:
@@ -484,6 +499,9 @@ class BypassEngine:
                         cleaned_procs.append(proc_name)
                 raw["excluded_processes"] = cleaned_procs
 
+            if tg_ws_enabled is not None:
+                raw["tg_ws_enabled"] = bool(tg_ws_enabled)
+
             if tg_ws_worker is not None:
                 raw["tg_ws_worker"] = _normalize_worker_host(tg_ws_worker)
 
@@ -532,7 +550,9 @@ class BypassEngine:
 
             self._maybe_prepare_network_profile()
             raw = self._read_raw_config()
-            want_tg_bridge = bool(raw.get("services", {}).get("telegram", True))
+            want_tg_bridge = bool(raw.get("services", {}).get("telegram", True)) and bool(
+                raw.get("tg_ws_enabled", True)
+            )
             config = core_main.load_config(self.config_path)
             if self._divert_factory is None and config.auto_pause_anticheat:
                 strict_ac, _ = detect_active_anticheats()
@@ -572,7 +592,7 @@ class BypassEngine:
                         "Нажмите «Отключить битый прокси» в OpenGate.",
                         sp["server"],
                     )
-            autottl = AutoTTLTracker(fallback_ttl=config.fake_ttl)
+            autottl = AutoTTLTracker(delta=config.autottl_delta, fallback_ttl=config.fake_ttl)
             wd_filter = core_main.build_windivert_filter(config)
 
             self._stop_event.clear()
@@ -826,6 +846,10 @@ class BypassEngine:
     def open_telegram_proxy(self, *, launch_uri: bool = True) -> dict[str, Any]:
         """Ensure local Telegram WSS bridge is running and trigger tg://socks URI."""
         with self._lock:
+            raw = self._read_raw_config()
+            if not raw.get("tg_ws_enabled", True):
+                raw["tg_ws_enabled"] = True
+                self._write_raw_config(raw)
             is_running = self._running
         if not is_running and (self._divert_factory is not None or core_main.is_admin_windows()):
             self.start()

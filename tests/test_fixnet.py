@@ -843,7 +843,7 @@ class MainFlowTests(unittest.TestCase):
                     divert_factory=lambda flt: DummyDivert(flt),
                 )
             self.assertTrue(res.success)
-            self.assertEqual(res.selected_name, "Fake + Split (Auto-TTL + Disorder)")
+            self.assertEqual(res.selected_name, "Fake + Split (Auto-TTL-2 + Disorder)")
             saved = json.loads(tmp_cfg.read_text(encoding="utf-8"))
             self.assertEqual(saved["strategy"], "fake_split")
             self.assertEqual(saved["fake"]["fake_method"], "auto_ttl")
@@ -1566,6 +1566,148 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual(len(frames), 2)
         self.assertEqual(frames[0], abr_cipher[64 : 64 + 13])
         self.assertEqual(frames[1], abr_cipher[64 + 13 :])
+
+    def test_telegram_dc_skips_midstream_tls_records_and_tracked_tls_flows(self) -> None:
+        import time
+
+        cfg = replace(
+            app_main.load_config(PROJECT_ROOT / "config.json"),
+            strategy="fake_split",
+            fake_method="auto_ttl",
+            autottl_delta=1,
+            fake_repeats=2,
+        )
+        wd = MockWinDivert()
+        tracker = app_main.ProcessTracker((), cache_ttl_sec=60.0)
+        flow_tracker = FlowTracker(ttl_sec=0.01)
+        tg_matcher = IpCidrMatcher(("149.154.160.0/20",))
+        target_matcher = DomainMatcher(cfg.target_domains)
+        zero_matcher = DomainMatcher(cfg.google_zero_ip_id_domains)
+        autottl = app_autottl.AutoTTLTracker(delta=cfg.autottl_delta, fallback_ttl=4)
+
+        def _tg_pkt(data: bytes, port: int) -> FakePacket:
+            pkt = build_ipv4_tcp_packet(data, src_port=port, dst_port=443)
+            pkt.dst_addr = "149.154.167.220"
+            return pkt
+
+        hello = build_fake_client_hello("kws2.web.telegram.org")
+        pkt1 = _tg_pkt(hello, 58376)
+        self.assertEqual(
+            app_main.handle_packet(
+                wd, pkt1, cfg, tracker, logging.getLogger("test"),
+                autottl=autottl, target_matcher=target_matcher,
+                zero_ip_matcher=zero_matcher, telegram_ip_matcher=tg_matcher,
+                flow_tracker=flow_tracker, packet_factory=FakePacket,
+            ),
+            "fake_split",
+        )
+        sent_after_hello = len(wd.sent)
+
+        # Follow-up TLS Finished (0x14 0x03 0x03) and TLS AppData (0x17 0x03 0x03) MUST pass through
+        for tls_rec in (b"\x14\x03\x03\x00\x01\x01" + b"\xaa" * 80, b"\x17\x03\x03\x00\xe0" + b"\xbb" * 220):
+            pkt = _tg_pkt(tls_rec, 58376)
+            self.assertEqual(
+                app_main.handle_packet(
+                    wd, pkt, cfg, tracker, logging.getLogger("test"),
+                    autottl=autottl, target_matcher=target_matcher,
+                    zero_ip_matcher=zero_matcher, telegram_ip_matcher=tg_matcher,
+                    flow_tracker=flow_tracker, packet_factory=FakePacket,
+                ),
+                "passthrough",
+            )
+        self.assertEqual(len(wd.sent), sent_after_hello + 2)
+
+        # Even if non-TLS counter TTL expires (>0.01s), tracked TLS flow skips raw MTProto desync
+        time.sleep(0.03)
+        late_data = b"\xaa\xbb\xcc\xdd\xee" * 40
+        pkt_late = _tg_pkt(late_data, 58376)
+        self.assertEqual(
+            app_main.handle_packet(
+                wd, pkt_late, cfg, tracker, logging.getLogger("test"),
+                telegram_ip_matcher=tg_matcher, flow_tracker=flow_tracker, packet_factory=FakePacket,
+            ),
+            "passthrough",
+        )
+
+        # Raw non-TLS MTProto flow on a different port STILL gets desynced on initial packet
+        raw_mt = b"\xaa\xbb\xcc\xdd\xee" * 16
+        pkt_mt = _tg_pkt(raw_mt, 59999)
+        self.assertEqual(
+            app_main.handle_packet(
+                wd, pkt_mt, cfg, tracker, logging.getLogger("test"),
+                autottl=autottl, target_matcher=target_matcher,
+                telegram_ip_matcher=tg_matcher, flow_tracker=flow_tracker, packet_factory=FakePacket,
+            ),
+            "fake_split",
+        )
+
+    def test_autottl_delta_and_strict_youtube_candidates(self) -> None:
+        from autottl import AutoTTLTracker
+
+        # Default delta=2 gives TTL=4 on 6-hop local Google GGC (not TTL=3), and delta=1 gives TTL=5
+        self.assertEqual(AutoTTLTracker()._compute_decoy_ttl(6), 4)
+        self.assertEqual(AutoTTLTracker(delta=1)._compute_decoy_ttl(6), 5)
+
+        seen_profiles: list[str] = []
+
+        class _StubDivert:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            def __enter__(self) -> "_StubDivert":
+                return self
+
+            def __exit__(self, *_args: Any) -> None:
+                pass
+
+            def recv(self, timeout: float = 0.1) -> Any:
+                raise TimeoutError
+
+        def fake_probe(host: str, _port: int, _timeout: float) -> tuple[bool, float]:
+            if len(seen_profiles) < 12:
+                # Track how many host checks happened: first 3 profiles (6 probes) -> only discord passes on #3
+                seen_profiles.append(host)
+                idx = len(seen_profiles) - 1
+                prof_idx = idx // 2
+                if prof_idx == 2 and host == "discord.com":
+                    return True, 120.0
+                if prof_idx >= 3:
+                    return True, 150.0
+                return False, 1500.0
+            return True, 150.0
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_cfg = Path(tmpdir) / "config.json"
+            shutil.copyfile(PROJECT_ROOT / "config.json", tmp_cfg)
+            with patch.object(app_autotune, "save_network_profile"):
+                res = app_autotune.run_autotune(
+                    tmp_cfg,
+                    probe_fn=fake_probe,
+                    divert_factory=_StubDivert,
+                )
+            self.assertTrue(res.success)
+            self.assertIn("Auto-TTL-1", res.selected_name)
+            self.assertEqual(len(res.passed_hosts), 2)
+            saved = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(saved["autottl_delta"], 1)
+            self.assertEqual(saved["fake"]["repeats"], 6)
+
+    def test_tg_bridge_uses_non_conflicting_port_and_toggle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_cfg = Path(tmpdir) / "config.json"
+            shutil.copyfile(PROJECT_ROOT / "config.json", tmp_cfg)
+            eng = app_engine.BypassEngine(tmp_cfg, divert_factory=lambda *_: MockWinDivert())
+            bridge = app_gui.DesktopBridge(eng, check_autostart=False)
+
+            st0 = bridge.get_state()
+            self.assertEqual(st0["tg_proxy"]["requested_port"], 1445)
+            self.assertNotIn(1443, app_tg_ws._PREFERRED_PORTS)
+            self.assertTrue(st0["tg_ws_enabled"])
+
+            st_off = bridge.set_tg_ws_enabled(False)
+            self.assertFalse(st_off["tg_ws_enabled"])
+            saved = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+            self.assertFalse(saved["tg_ws_enabled"])
 
 
 if __name__ == "__main__":

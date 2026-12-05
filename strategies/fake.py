@@ -237,7 +237,7 @@ def apply_fake_strategy(
     win_divert: Any,
     packet: Any,
     *,
-    fake_sni: str = "tracker.gg",
+    fake_sni: str = "www.google.com",
     fake_method: str = "bad_checksum",
     seq_offset: int = 10_000_000,
     ack_offset: int = DEFAULT_BAD_ACK_OFFSET,

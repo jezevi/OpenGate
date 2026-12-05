@@ -195,6 +195,16 @@ def extract_http_host(payload: bytes) -> str | None:
     return None
 
 
+def looks_like_tls_record(payload: bytes) -> bool:
+    """Return True if ``payload`` begins with a valid TLS 1.0-1.3 record header."""
+    return (
+        len(payload) >= 5
+        and payload[0] in (0x14, 0x15, 0x16, 0x17)
+        and payload[1] == 0x03
+        and payload[2] <= 0x04
+    )
+
+
 def is_quic_initial(payload: bytes) -> bool:
     """Return True if UDP payload looks like a QUIC v1/v2 Initial handshake packet."""
     if len(payload) < 1200:
@@ -314,7 +324,34 @@ class FlowTracker:
         self._max_flows = max_flows
         self._ttl_sec = ttl_sec
         self._flows: OrderedDict[tuple[int, str, int], tuple[int, float]] = OrderedDict()
+        self._tls_flows: OrderedDict[tuple[int, str, int], float] = OrderedDict()
         self._learned_ips: OrderedDict[str, float] = OrderedDict()
+
+    def mark_tls_flow(self, src_port: int, dst_addr: str, dst_port: int) -> None:
+        """Remember a TCP flow that already began as TLS/HTTP so mid-stream records are skipped."""
+        key = (src_port, dst_addr, dst_port)
+        now = time.monotonic()
+        if key in self._tls_flows:
+            self._tls_flows[key] = now
+            self._tls_flows.move_to_end(key)
+            return
+        self._tls_flows[key] = now
+        while len(self._tls_flows) > self._max_flows:
+            self._tls_flows.popitem(last=False)
+
+    def is_tls_flow(self, src_port: int, dst_addr: str, dst_port: int) -> bool:
+        """Return True if ``key`` was previously identified as an active TLS/HTTP flow."""
+        key = (src_port, dst_addr, dst_port)
+        ts = self._tls_flows.get(key)
+        if ts is None:
+            return False
+        now = time.monotonic()
+        if (now - ts) > 3600.0:
+            self._tls_flows.pop(key, None)
+            return False
+        self._tls_flows[key] = now
+        self._tls_flows.move_to_end(key)
+        return True
 
     def remember_target_ip(self, addr: str) -> None:
         """Record an IP seen serving a matched target domain (for PQ truncated ClientHellos)."""
@@ -349,7 +386,9 @@ class FlowTracker:
         *,
         max_packets: int = 2,
     ) -> bool:
-        """Return True for the first ``max_packets`` payload packets on a TCP flow."""
+        """Return True for the first ``max_packets`` payload packets on a non-TLS TCP flow."""
+        if self.is_tls_flow(src_port, dst_addr, dst_port):
+            return False
         key = (src_port, dst_addr, dst_port)
         now = time.monotonic()
 

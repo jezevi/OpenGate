@@ -917,7 +917,14 @@
             <span class="section-title">Telegram Desktop (WSS-мост)</span>
             <button id="tgConnectBtn" class="pill-btn" onclick="connectTelegramDesktop()">Подключить ТГ</button>
           </div>
-          <div id="tgProxyText" class="row-sub" style="color: var(--text);">Локальный SOCKS5 127.0.0.1:1443</div>
+          <div id="tgBridgeRow" class="row-item" style="margin-bottom: 10px;" onclick="toggleTgBridge()">
+            <div>
+              <div>Встроенный WSS-мост Telegram</div>
+              <div class="row-sub">Порт 1445 — не конфликтует со сторонним tg-ws-proxy (1443)</div>
+            </div>
+            <span class="mini-switch"></span>
+          </div>
+          <div id="tgProxyText" class="row-sub" style="color: var(--text);">Локальный SOCKS5 127.0.0.1:1445</div>
           <div class="field-label">Cloudflare Worker (если на тесте выше Telegram WS: IP-блок)</div>
           <div class="inline-form">
             <input id="workerInput" class="glass-input" type="text" placeholder="my-tg.workers.dev" />
@@ -927,7 +934,7 @@
             <span class="row-sub">Бесплатный Worker в Cloudflare обходит IP-блок 149.154.*</span>
             <button id="copyWorkerBtn" class="pill-btn" onclick="copyWorkerCode()">Код Worker</button>
           </div>
-          <div class="row-sub">В Telegram Desktop: «Использовать собственный прокси» -> SOCKS5 127.0.0.1:1443</div>
+          <div id="tgManualHint" class="row-sub">В Telegram Desktop: нажмите «Открыть в ТГ» или пропишите вручную SOCKS5 127.0.0.1:1445</div>
         </div>
 
         <div class="bento-card">
@@ -1132,12 +1139,28 @@
       const tg = state.tg_proxy || {};
       const tgText = document.getElementById("tgProxyText");
       const tgBtn = document.getElementById("tgConnectBtn");
-      if (tg.enabled) {
-        tgText.textContent = `WSS-мост активен: 127.0.0.1:${tg.port} (WS-сессий: ${tg.ws_relayed || 0})`;
+      const tgHint = document.getElementById("tgManualHint");
+      const tgBridgeEnabled = state.tg_ws_enabled !== false;
+      const tgBridgeRow = document.getElementById("tgBridgeRow");
+      if (tgBridgeRow) tgBridgeRow.classList.toggle("on", tgBridgeEnabled);
+      const activeTgPort = tg.port || 1445;
+      const reqTgPort = tg.requested_port || 1445;
+      if (!tgBridgeEnabled) {
+        tgText.textContent = "Встроенный WSS-мост отключён (сторонний tg-ws-proxy работает свободно)";
+        tgBtn.textContent = "Включить и открыть";
+      } else if (tg.enabled) {
+        const altPortNote = activeTgPort !== reqTgPort ? ` (порт ${reqTgPort} занят другим приложением)` : "";
+        const sessionNote = (tg.ws_relayed || 0) === 0 ? " — нажмите «Открыть в ТГ», чтобы подключить клиент" : "";
+        tgText.textContent = `WSS-мост активен: 127.0.0.1:${activeTgPort}${altPortNote} (WS-сессий: ${tg.ws_relayed || 0})${sessionNote}`;
         tgBtn.textContent = "Открыть в ТГ";
       } else {
-        tgText.textContent = "Локальный SOCKS5 127.0.0.1:1443 (запустится со стартом обхода)";
+        tgText.textContent = `Локальный SOCKS5 127.0.0.1:${activeTgPort} (запустится со стартом обхода)`;
         tgBtn.textContent = "Подключить ТГ";
+      }
+      if (tgHint) {
+        tgHint.textContent = tgBridgeEnabled
+          ? `В Telegram Desktop: «Использовать собственный прокси» -> SOCKS5 127.0.0.1:${activeTgPort}`
+          : "Если используете отдельный tg-ws-proxy или Zapret для ТГ — встроенный мост не занимает его порт.";
       }
 
       const ac = state.anticheat || {};
@@ -1277,6 +1300,13 @@
     async function toggleAutostart() {
       if (currentState && window.pywebview?.api) {
         render(await window.pywebview.api.set_autostart(!currentState.autostart));
+      }
+    }
+
+    async function toggleTgBridge() {
+      if (currentState && window.pywebview?.api) {
+        const cur = currentState.tg_ws_enabled !== false;
+        render(await window.pywebview.api.set_tg_ws_enabled(!cur));
       }
     }
 

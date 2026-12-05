@@ -2,7 +2,7 @@
 
 *made by Jez*
 
-Windows 11/10 selective DPI bypass desktop utility built on WinDivert (`pydivert`) with an embedded Telegram WebSocket bridge (`127.0.0.1:1443`), network diagnostics, and Neo-Brutalist EdgeChromium UI (`pywebview`).
+Windows 11/10 selective DPI bypass desktop utility built on WinDivert (`pydivert`) with an embedded Telegram WebSocket bridge (`127.0.0.1:1445`, avoiding external `1443`), network diagnostics, and Neo-Brutalist EdgeChromium UI (`pywebview`).
 
 ## Features
 

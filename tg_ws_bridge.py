@@ -39,7 +39,7 @@ _DC_PLANET_NAMES = {
 }
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-_PREFERRED_PORTS = (1443, 1444, 1445, 1446, 1447, 1448, 0)
+_PREFERRED_PORTS = (1445, 1446, 1447, 1448, 1449, 0)
 
 _DC_IPV4_NETS: tuple[tuple[ipaddress.IPv4Network, int], ...] = (
     (ipaddress.ip_network("149.154.175.48/28"), 1),
@@ -632,7 +632,7 @@ class TelegramWsBridge:
         self,
         *,
         host: str = "127.0.0.1",
-        port: int = 1443,
+        port: int = 1445,
         logger: logging.Logger | None = None,
         ws_connector: Callable[[int, bool], WebSocketClient] | None = None,
         worker_getter: Callable[[], str] | None = None,
@@ -669,6 +669,7 @@ class TelegramWsBridge:
                 "enabled": self.running,
                 "host": self.host,
                 "port": self.port,
+                "requested_port": self.requested_port,
                 "url": self.proxy_url,
                 "connections": self._connections,
                 "ws_relayed": self._ws_relayed,
@@ -705,7 +706,15 @@ class TelegramWsBridge:
             daemon=True,
         )
         self._accept_thread.start()
-        self._logger.info("Telegram WS-мост запущен: %s:%d", self.host, self.port)
+        if self.port != self.requested_port:
+            self._logger.warning(
+                "Порт %d занят другим процессом — Telegram WS-мост запущен на %s:%d",
+                self.requested_port,
+                self.host,
+                self.port,
+            )
+        else:
+            self._logger.info("Telegram WS-мост запущен: %s:%d", self.host, self.port)
         return self.port
 
     def stop(self) -> None:
@@ -837,6 +846,7 @@ class TelegramWsBridge:
         header = _recv_exact(client, 2)
         ver, nmethods = header[0], header[1]
         if ver != 0x05:
+            self._logger.info("Telegram мост: клиент подключился не по SOCKS5 (byte0=0x%02x) — выберите SOCKS5 127.0.0.1:%d", ver, self.port)
             return None
         _recv_exact(client, nmethods)
         client.sendall(b"\x05\x00")  # NO AUTH
@@ -844,6 +854,7 @@ class TelegramWsBridge:
         req = _recv_exact(client, 4)
         ver, cmd, _, atyp = req[0], req[1], req[2], req[3]
         if ver != 0x05 or cmd != 0x01:
+            self._logger.info("Telegram мост: неподдерживаемая SOCKS5-команда cmd=%d", cmd)
             client.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
             return None
 
