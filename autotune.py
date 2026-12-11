@@ -50,7 +50,7 @@ CANDIDATE_PROFILES: tuple[CandidateProfile, ...] = (
         patch={
             "autottl_delta": 2,
             "zapret_alt2": {"fake_method": "bad_seq", "seqovl": 681, "repeats": 8, "disorder": False},
-            "udp": {"quic_mode": "fake"},
+            "udp": {"quic_mode": "drop"},
         },
     ),
     CandidateProfile(

@@ -1709,6 +1709,110 @@ class MainFlowTests(unittest.TestCase):
             saved = json.loads(tmp_cfg.read_text(encoding="utf-8"))
             self.assertFalse(saved["tg_ws_enabled"])
 
+    def test_windivert_filter_excludes_rtp_audio_and_nonblocking_tracker(self) -> None:
+        import pydivert
+
+        cfg = app_main.load_config(PROJECT_ROOT / "config.json")
+        wd_filter = app_main.build_windivert_filter(cfg)
+        self.assertIn("udp.Payload[0] == 0 and udp.Payload[1] == 1", wd_filter)
+        self.assertIn("udp.PayloadLength >= 1200 and udp.Payload[0] >= 192", wd_filter)
+        ok, pos, msg = pydivert.WinDivert.check_filter(wd_filter)
+        self.assertTrue(ok, f"Invalid WinDivert filter at {pos}: {msg}")
+
+        # Non-blocking ProcessTracker never calls psutil inside packet hot path
+        fake_proc = MagicMock()
+        fake_proc.info = {"pid": 900, "name": "steam.exe"}
+        conn_steam = types.SimpleNamespace(pid=900, laddr=types.SimpleNamespace(port=49500))
+        with (
+            patch.object(app_main.psutil, "process_iter", return_value=[fake_proc]) as p_iter,
+            patch.object(app_main.psutil, "net_connections", return_value=[conn_steam]) as p_conns,
+        ):
+            nb = app_main.ProcessTracker(("steam.exe",), nonblocking=True)
+            nb.refresh(force=True)
+            self.assertEqual(p_iter.call_count, 1)
+            self.assertEqual(p_conns.call_count, 1)
+
+            self.assertTrue(nb.is_packet_from_target(build_ipv4_tcp_packet(b"a", src_port=49500), is_handshake=True))
+            self.assertFalse(nb.is_packet_from_target(build_ipv4_tcp_packet(b"a", src_port=49501), is_handshake=True))
+            # Hot-path checks triggered zero additional psutil calls
+            self.assertEqual(p_iter.call_count, 1)
+            self.assertEqual(p_conns.call_count, 1)
+
+        # QUIC fake mode rate-limits retries on the same UDP flow to 1 desync burst
+        wd = MockWinDivert()
+        ft = FlowTracker()
+        tr = app_main.ProcessTracker(())
+        quic_pkt = build_ipv4_udp_packet(build_fake_quic_initial(), src_port=58914, dst_port=443)
+        self.assertEqual(
+            app_main.handle_packet(wd, quic_pkt, cfg, tr, logging.getLogger("test"), flow_tracker=ft, packet_factory=FakePacket),
+            "udp_quic",
+        )
+        self.assertEqual(len(wd.sent), 12)
+        wd.sent.clear()
+        self.assertEqual(
+            app_main.handle_packet(wd, quic_pkt, cfg, tr, logging.getLogger("test"), flow_tracker=ft, packet_factory=FakePacket),
+            "passthrough",
+        )
+        self.assertEqual(len(wd.sent), 1)
+
+        # Asynchronous RingLogHandler flushes queued disk lines cleanly on close()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = Path(tmpdir) / "async.log"
+            handler = app_engine.RingLogHandler(maxlen=10, log_file=log_path)
+            logger = logging.getLogger("test_async_ring")
+            logger.handlers.clear()
+            logger.setLevel(logging.INFO)
+            logger.addHandler(handler)
+            logger.info("hello async log")
+            handler.close()
+            logger.handlers.clear()
+            self.assertIn("hello async log", log_path.read_text(encoding="utf-8"))
+
+    def test_long_lived_mtproto_cap_and_adaptive_fallback_on_retransmit(self) -> None:
+        import time
+
+        # Long-lived Telegram flow: once 2 desyncs are spent, keepalives must NOT re-arm desync
+        # even after the per-flow TTL elapses (log: 350 bursts on one flow over 4 hours).
+        ft = FlowTracker(ttl_sec=0.01)
+        self.assertTrue(ft.should_desync_non_tls(57402, "149.154.167.50", 443))
+        self.assertTrue(ft.should_desync_non_tls(57402, "149.154.167.50", 443))
+        time.sleep(0.03)
+        self.assertFalse(ft.should_desync_non_tls(57402, "149.154.167.50", 443))
+        # A fresh flow still gets its initial desync
+        self.assertTrue(ft.should_desync_non_tls(57403, "149.154.167.50", 443))
+
+        self.assertEqual(app_main._mid_sld_offset("rr7---sn-jvhnu5g-n8vr.googlevideo.com"), 27)
+        self.assertEqual(FlowTracker.subnet_key("212.188.35.210"), "212.188.35.0/24")
+
+        cfg = replace(app_main.load_config(PROJECT_ROOT / "config.json"), strategy="zapret_alt2")
+        self.assertEqual(app_main._fallback_chain(cfg), ("disorder", "fake_disorder"))
+        tracker = app_main.ProcessTracker((), cache_ttl_sec=60.0)
+        logger = logging.getLogger("test_fallback")
+        ft = FlowTracker()
+        hello = build_fake_client_hello("rr7---sn-jvhnu5g-n8vr.googlevideo.com")
+
+        def _send(src_port: int, dst: str) -> str:
+            wd = MockWinDivert()
+            pkt = build_ipv4_tcp_packet(hello, src_port=src_port, dst_port=443)
+            pkt.dst_addr = dst
+            return app_main.handle_packet(
+                wd, pkt, cfg, tracker, logger, flow_tracker=ft, packet_factory=FakePacket
+            )
+
+        # Flow 1: primary, then OS retransmits the same segment -> rotate to disorder, fake_disorder
+        self.assertEqual(_send(61608, "212.188.35.12"), "zapret_alt2")
+        self.assertEqual(_send(61608, "212.188.35.12"), "fallback_disorder")
+        self.assertEqual(_send(61608, "212.188.35.12"), "fallback_fake_disorder")
+        self.assertEqual(ft.fallback_level("212.188.35.12"), 0)
+        # Flow 2 fails at primary too -> the whole /24 escalates to disorder for new flows
+        self.assertEqual(_send(61609, "212.188.35.19"), "zapret_alt2")
+        self.assertEqual(_send(61609, "212.188.35.19"), "fallback_disorder")
+        self.assertEqual(ft.fallback_level("212.188.35.210"), 1)
+        self.assertEqual(_send(61610, "212.188.35.210"), "fallback_disorder")
+        # Other Google nodes that answer keep using the configured strategy
+        self.assertEqual(_send(61611, "142.251.153.4"), "zapret_alt2")
+        self.assertEqual(_send(61612, "142.251.153.4"), "zapret_alt2")
+
 
 if __name__ == "__main__":
     unittest.main()

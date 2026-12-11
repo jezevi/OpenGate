@@ -393,12 +393,22 @@ def build_windivert_filter(config: AppConfig) -> str:
         outbound_clauses.append("(tcp and tcp.PayloadLength > 0)")
 
     if config.udp_enabled:
-        udp_terms = [f"udp.DstPort == {p}" for p in (*config.udp_quic_ports, *config.udp_stun_ports)]
+        udp_clauses: list[str] = []
+        if config.udp_quic_ports:
+            quic_ports_expr = " or ".join(f"udp.DstPort == {p}" for p in config.udp_quic_ports)
+            udp_clauses.append(
+                f"(({quic_ports_expr}) and udp.PayloadLength >= 1200 and udp.Payload[0] >= 192)"
+            )
+        stun_port_terms = [f"udp.DstPort == {p}" for p in config.udp_stun_ports]
         for start, end in config.udp_discord_port_ranges:
-            udp_terms.append(f"(udp.DstPort >= {start} and udp.DstPort <= {end})")
-        if udp_terms:
-            udp_expr = " or ".join(udp_terms)
-            outbound_clauses.append(f"(udp and udp.PayloadLength > 0 and ({udp_expr}))")
+            stun_port_terms.append(f"(udp.DstPort >= {start} and udp.DstPort <= {end})")
+        if stun_port_terms:
+            stun_expr = " or ".join(stun_port_terms)
+            udp_clauses.append(
+                f"(({stun_expr}) and udp.PayloadLength >= 20 and udp.Payload[0] == 0 and udp.Payload[1] == 1)"
+            )
+        if udp_clauses:
+            outbound_clauses.append(f"(udp and ({' or '.join(udp_clauses)}))")
 
     parts = [f"(outbound and ({' or '.join(outbound_clauses)}))"]
 
@@ -458,6 +468,7 @@ class ProcessTracker:
         process_names: tuple[str, ...] | str,
         cache_ttl_sec: float = 0.5,
         min_force_refresh_interval_sec: float = 0.005,
+        nonblocking: bool = False,
     ) -> None:
         if isinstance(process_names, str):
             names = (process_names,) if process_names.strip() else ()
@@ -466,8 +477,10 @@ class ProcessTracker:
         self.process_names: frozenset[str] = frozenset(n.strip().lower() for n in names if n.strip())
         self.cache_ttl_sec = cache_ttl_sec
         self.min_force_refresh_interval_sec = min_force_refresh_interval_sec
+        self.nonblocking = nonblocking
         self._pids: set[int] = set()
         self._local_ports: set[int] = set()
+        self._snapshot: tuple[frozenset[int], frozenset[int]] = (frozenset(), frozenset())
         self._last_refresh: float = 0.0
 
     @property
@@ -513,6 +526,7 @@ class ProcessTracker:
 
         self._pids = pids
         self._local_ports = local_ports
+        self._snapshot = (frozenset(pids), frozenset(local_ports))
         self._last_refresh = now
 
     def is_packet_from_target(self, packet: Any, *, is_handshake: bool = False) -> bool:
@@ -520,15 +534,18 @@ class ProcessTracker:
         if not self.enabled:
             return True
 
-        self.refresh(force=False)
+        if not self.nonblocking:
+            self.refresh(force=False)
+        snap_pids, snap_ports = self._snapshot
 
         packet_pid = getattr(packet, "process_id", None)
         if packet_pid is not None:
-            if int(packet_pid) in self._pids:
+            pid_int = int(packet_pid)
+            if pid_int in snap_pids:
                 return True
-            if is_handshake:
+            if is_handshake and not self.nonblocking:
                 self.refresh(force=True)
-                return int(packet_pid) in self._pids
+                return pid_int in self._snapshot[0]
             return False
 
         src_port = getattr(packet, "src_port", None)
@@ -539,12 +556,12 @@ class ProcessTracker:
         if src_port is None:
             return False
 
-        if src_port in self._local_ports:
+        if src_port in snap_ports:
             return True
 
-        if is_handshake:
+        if is_handshake and not self.nonblocking:
             self.refresh(force=True)
-            return src_port in self._local_ports
+            return src_port in self._snapshot[1]
 
         return False
 
@@ -593,6 +610,7 @@ def handle_packet(
             logger,
             patterns=active_patterns,
             telegram_ip_matcher=telegram_ip_matcher,
+            flow_tracker=flow_tracker,
             excluded_tracker=excluded_tracker,
             packet_factory=packet_factory,
         )
@@ -629,6 +647,7 @@ def _handle_udp_packet(
     *,
     patterns: PatternStore,
     telegram_ip_matcher: IpCidrMatcher | None = None,
+    flow_tracker: FlowTracker | None = None,
     excluded_tracker: ProcessTracker | None = None,
     packet_factory: Callable[..., Any] | None = None,
 ) -> str:
@@ -674,6 +693,12 @@ def _handle_udp_packet(
     if quic and config.quic_mode == "passthrough":
         win_divert.send(packet, recalculate_checksum=False)
         return "passthrough"
+
+    if quic and flow_tracker is not None:
+        src_p = int(packet.udp.src_port)
+        if not flow_tracker.should_desync_non_tls(src_p, dst_addr, dst_port, max_packets=1):
+            win_divert.send(packet, recalculate_checksum=False)
+            return "passthrough"
 
     repeats = config.udp_quic_repeats if quic else config.udp_discord_repeats
     fake_pattern = patterns.quic_google if quic else patterns.discord_udp
@@ -825,6 +850,29 @@ def _handle_tcp_packet(
         win_divert.send(packet, recalculate_checksum=False)
         return "passthrough"
 
+    # Adaptive fallback: when the OS retransmits the same ClientHello/HTTP request, the server never
+    # answered (typical for DPI-throttled local Google GGC nodes). Rotate strategies for this
+    # retransmit and escalate the whole /24 after repeated failures.
+    fallback_name: str | None = None
+    if flow_tracker is not None and not mtproto_match:
+        chain = _fallback_chain(config)
+        levels = len(chain) + 1
+        attempt, start_level = flow_tracker.note_client_hello(
+            int(packet.tcp.src_port), dst_addr, int(packet.tcp.dst_port), int(packet.tcp.seq_num)
+        )
+        if attempt >= 2:
+            failed_level = (start_level + attempt - 2) % levels
+            new_level = flow_tracker.report_fallback_failure(dst_addr, failed_level, levels=levels)
+            if new_level is not None:
+                logger.info(
+                    "Адаптивный обход: %s не отвечает на ClientHello -> переключаю на %s",
+                    flow_tracker.subnet_key(dst_addr),
+                    chain[new_level - 1] if new_level > 0 else config.strategy,
+                )
+        level = (start_level + attempt - 1) % levels
+        if level > 0:
+            fallback_name = chain[level - 1]
+
     try:
         resolved_alt2_ttl = (
             autottl.get_decoy_ttl(packet.dst_addr)
@@ -836,6 +884,24 @@ def _handle_tcp_packet(
             if (autottl is not None and config.fake_method == "auto_ttl")
             else config.fake_ttl
         )
+
+        if fallback_name is not None:
+            return _apply_fallback_strategy(
+                fallback_name,
+                win_divert,
+                packet,
+                payload,
+                config,
+                logger,
+                sni_info=sni_info,
+                target_host=target_host,
+                http_host=http_host,
+                session_id=session_id,
+                ip_id_zero=ip_id_zero,
+                resolved_alt2_ttl=resolved_alt2_ttl,
+                patterns=patterns,
+                packet_factory=packet_factory,
+            )
 
         if config.strategy == "zapret_alt2":
             fake_override = (
@@ -1001,6 +1067,116 @@ def _handle_tcp_packet(
         )
         win_divert.send(packet, recalculate_checksum=False)
         return "passthrough"
+
+
+def _fallback_chain(config: AppConfig) -> tuple[str, ...]:
+    """Alternative TCP strategies tried on ClientHello retransmits (primary-equivalent excluded)."""
+    if config.strategy == "zapret_alt2":
+        primary = "alt2"
+    elif config.strategy in ("split", "multisplit") and config.disorder:
+        primary = "disorder"
+    elif config.strategy == "fake_split" and config.disorder:
+        primary = "fake_disorder"
+    else:
+        primary = ""
+    return tuple(name for name in ("disorder", "fake_disorder", "alt2") if name != primary)
+
+
+def _mid_sld_offset(hostname: str) -> int:
+    """Offset (inside the SNI hostname) of the middle of the second-level domain (zapret ``midsld``)."""
+    labels = hostname.split(".")
+    if len(labels) < 2 or not labels[-2]:
+        return max(1, len(hostname) // 2)
+    sld = labels[-2]
+    start = len(hostname) - len(labels[-1]) - 1 - len(sld)
+    return max(1, start + len(sld) // 2)
+
+
+def _apply_fallback_strategy(
+    name: str,
+    win_divert: Any,
+    packet: Any,
+    payload: bytes,
+    config: AppConfig,
+    logger: logging.Logger,
+    *,
+    sni_info: SNIInfo | None,
+    target_host: str,
+    http_host: str | None,
+    session_id: bytes,
+    ip_id_zero: bool,
+    resolved_alt2_ttl: int,
+    patterns: PatternStore,
+    packet_factory: Callable[..., Any] | None,
+) -> str:
+    """Send ``packet`` using fallback strategy ``name`` (disorder / fake_disorder / alt2)."""
+    split_offset = _mid_sld_offset(sni_info.hostname) if sni_info is not None else 1
+    if name == "alt2":
+        res = apply_zapret_combo_strategy(
+            win_divert,
+            packet,
+            split_pos=config.alt2_split_pos,
+            seqovl=config.alt2_seqovl,
+            fake_sni=config.alt2_fake_sni,
+            fake_method=config.alt2_fake_method,
+            seq_offset=config.alt2_seq_offset,
+            ack_offset=config.alt2_ack_offset,
+            fake_ttl=resolved_alt2_ttl,
+            repeats=config.alt2_repeats,
+            session_id=session_id if config.alt2_dupsid else b"",
+            ip_id_zero=ip_id_zero,
+            disorder=config.alt2_disorder,
+            fake_tls_pattern=patterns.tls_google,
+            seqovl_pattern=patterns.tls_google,
+            fake_payload_override=(
+                build_fake_http_request(config.alt2_fake_http_host) if http_host is not None else None
+            ),
+            packet_factory=packet_factory,
+        )
+        sizes: tuple[int, ...] = res.segment_sizes
+    else:
+        if name == "fake_disorder":
+            send_fake_packet(
+                win_divert,
+                packet,
+                fake_sni=config.fake_sni,
+                fake_method="bad_seq",
+                seq_offset=-10_000,
+                ack_offset=DEFAULT_BAD_ACK_OFFSET,
+                fake_ttl=config.fake_ttl,
+                repeats=6,
+                session_id=session_id,
+                ip_id_zero=ip_id_zero,
+                fake_tls_pattern=patterns.tls_google,
+                fake_payload_override=(
+                    build_fake_http_request(config.alt2_fake_http_host) if http_host is not None else None
+                ),
+                packet_factory=packet_factory,
+            )
+        split_res = apply_split_strategy(
+            win_divert,
+            packet,
+            sni_info,
+            split_offset_in_sni=split_offset,
+            disorder=True,
+            multisplit=True,
+            ip_id_zero=ip_id_zero,
+            packet_factory=packet_factory,
+        )
+        sizes = split_res.segment_sizes
+    logger.info(
+        "%s=%s retry (%s:%s -> %s:%s, payload=%dB) | fallback=%s sizes=%s",
+        "HTTP" if http_host else "SNI",
+        target_host,
+        packet.src_addr,
+        packet.src_port,
+        packet.dst_addr,
+        packet.dst_port,
+        len(payload),
+        name,
+        sizes,
+    )
+    return f"fallback_{name}"
 
 
 def run_proxy(

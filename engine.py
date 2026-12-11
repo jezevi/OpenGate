@@ -183,24 +183,60 @@ STRATEGY_META: tuple[dict[str, str], ...] = (
 
 
 class RingLogHandler(logging.Handler):
-    """Stores recent formatted log lines in memory and appends to ``log_file`` without locking."""
+    """Stores recent formatted log lines in memory and flushes ``log_file`` asynchronously."""
 
     def __init__(self, maxlen: int = 120, log_file: Path | None = None) -> None:
         super().__init__()
         self._lines: deque[str] = deque(maxlen=maxlen)
+        self._pending_disk: deque[str] = deque()
         self._lock = threading.Lock()
         self._log_file = log_file
+        self._stop_flush = threading.Event()
+        self._flush_thread: threading.Thread | None = None
+        if self._log_file is not None:
+            self._flush_thread = threading.Thread(
+                target=self._flush_loop,
+                name="opengate-log-flush",
+                daemon=True,
+            )
+            self._flush_thread.start()
+
+    def _drain_to_disk(self) -> None:
+        if self._log_file is None:
+            return
+        with self._lock:
+            if not self._pending_disk:
+                return
+            batch = list(self._pending_disk)
+            self._pending_disk.clear()
+        try:
+            with self._log_file.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(batch) + "\n")
+        except OSError:
+            pass
+
+    def _flush_loop(self) -> None:
+        while not self._stop_flush.wait(0.4):
+            self._drain_to_disk()
+        self._drain_to_disk()
 
     def emit(self, record: logging.LogRecord) -> None:
         msg = self.format(record)
         with self._lock:
             self._lines.append(msg)
             if self._log_file is not None:
-                try:
-                    with self._log_file.open("a", encoding="utf-8") as fh:
-                        fh.write(msg + "\n")
-                except OSError:
-                    pass
+                self._pending_disk.append(msg)
+
+    def flush(self) -> None:
+        self._drain_to_disk()
+
+    def close(self) -> None:
+        self._stop_flush.set()
+        th = self._flush_thread
+        if th is not None and th.is_alive():
+            th.join(timeout=1.0)
+        self._drain_to_disk()
+        super().close()
 
     def get_lines(self) -> list[str]:
         with self._lock:
@@ -209,6 +245,7 @@ class RingLogHandler(logging.Handler):
     def clear(self) -> None:
         with self._lock:
             self._lines.clear()
+            self._pending_disk.clear()
 
 
 def compute_domains_for_services(
@@ -564,9 +601,11 @@ class BypassEngine:
                     self._logger.warning(self._last_error)
                     return self.get_state()
             patterns = core_main.load_patterns(config.bin_dir, self._logger)
+            is_real_divert = self._divert_factory is None
             tracker = core_main.ProcessTracker(
                 process_names=config.target_processes,
                 cache_ttl_sec=config.process_cache_ttl_sec,
+                nonblocking=is_real_divert,
             )
             tracker.refresh(force=True)
 
@@ -579,10 +618,13 @@ class BypassEngine:
                     config.excluded_processes or core_main.DEFAULT_EXCLUDED_PROCESSES,
                     cache_ttl_sec=2.0,
                     min_force_refresh_interval_sec=0.35,
+                    nonblocking=True,
                 )
-                if self._divert_factory is None
+                if is_real_divert
                 else None
             )
+            if excluded_tracker is not None:
+                excluded_tracker.refresh(force=True)
             if self._divert_factory is None:
                 sp = inspect_windows_system_proxy()
                 if sp["enabled"] and sp["local_alive"] is False:
@@ -621,7 +663,53 @@ class BypassEngine:
                 )
 
                 try:
+                    if is_real_divert and sys.platform == "win32":
+                        try:
+                            import ctypes
+
+                            k32 = ctypes.windll.kernel32
+                            k32.SetThreadPriority(k32.GetCurrentThread(), 1)
+                        except Exception:
+                            pass
+
+                    bg_stop = threading.Event()
+                    ac_stop_reason: list[str] = []
+                    bg_thread: threading.Thread | None = None
+                    if is_real_divert:
+                        def _bg_monitor_loop() -> None:
+                            tick = 0
+                            while not bg_stop.wait(1.0) and not self._stop_event.is_set():
+                                tick += 1
+                                if excluded_tracker is not None:
+                                    excluded_tracker.refresh(force=True)
+                                if tracker.enabled:
+                                    tracker.refresh(force=True)
+                                if config.auto_pause_anticheat and (tick % 3 == 0):
+                                    strict_ac, _ = detect_active_anticheats()
+                                    if strict_ac:
+                                        ac_names = ", ".join(strict_ac)
+                                        ac_stop_reason.append(
+                                            f"Авто-пауза: обнаружен {ac_names}, драйвер WinDivert выгружен."
+                                        )
+                                        break
+
+                        bg_thread = threading.Thread(
+                            target=_bg_monitor_loop,
+                            name="opengate-bg-monitor",
+                            daemon=True,
+                        )
+                        bg_thread.start()
+
                     with divert_factory(wd_filter) as win_divert:
+                        if is_real_divert and hasattr(win_divert, "set_param"):
+                            try:
+                                import pydivert
+
+                                win_divert.set_param(pydivert.consts.Param.QUEUE_LEN, 16384)
+                                win_divert.set_param(pydivert.consts.Param.QUEUE_TIME, 4000)
+                                win_divert.set_param(pydivert.consts.Param.QUEUE_SIZE, 33554432)
+                            except Exception:
+                                pass
                         self._running = True
                         if want_tg_bridge:
                             try:
@@ -636,23 +724,11 @@ class BypassEngine:
                         )
                         ready_event.set()
 
-                        last_ac_check = time.monotonic()
                         while not self._stop_event.is_set():
-                            now_mono = time.monotonic()
-                            if (
-                                self._divert_factory is None
-                                and config.auto_pause_anticheat
-                                and (now_mono - last_ac_check) >= 3.0
-                            ):
-                                last_ac_check = now_mono
-                                strict_ac, _ = detect_active_anticheats()
-                                if strict_ac:
-                                    ac_names = ", ".join(strict_ac)
-                                    self._last_error = (
-                                        f"Авто-пауза: обнаружен {ac_names}, драйвер WinDivert выгружен."
-                                    )
-                                    self._logger.warning(self._last_error)
-                                    break
+                            if ac_stop_reason:
+                                self._last_error = ac_stop_reason[0]
+                                self._logger.warning(self._last_error)
+                                break
                             try:
                                 packet = win_divert.recv(timeout=0.25)
                             except TimeoutError:
@@ -690,8 +766,12 @@ class BypassEngine:
                     self._last_error = err_msg
                     self._logger.error(err_msg)
                 finally:
+                    bg_stop.set()
+                    if bg_thread is not None and bg_thread.is_alive():
+                        bg_thread.join(timeout=1.0)
                     self._running = False
                     self._tg_bridge.stop()
+                    self._ring_handler.flush()
                     if self._divert_factory is None and core_main.is_admin_windows():
                         unload_windivert_driver()
                     ready_event.set()

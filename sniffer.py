@@ -320,12 +320,97 @@ class IpCidrMatcher:
 class FlowTracker:
     """Bounded LRU tracker counting initial outbound payload packets per TCP flow."""
 
+    EXHAUSTED_IDLE_SEC = 900.0
+    HELLO_RETRANSMIT_WINDOW_SEC = 30.0
+    FALLBACK_FAIL_THRESHOLD = 2
+    FALLBACK_LEVEL_TTL_SEC = 3600.0
+
     def __init__(self, *, max_flows: int = 4096, ttl_sec: float = 60.0) -> None:
         self._max_flows = max_flows
         self._ttl_sec = ttl_sec
         self._flows: OrderedDict[tuple[int, str, int], tuple[int, float]] = OrderedDict()
         self._tls_flows: OrderedDict[tuple[int, str, int], float] = OrderedDict()
         self._learned_ips: OrderedDict[str, float] = OrderedDict()
+        # (src_port, dst, dst_port) -> (tcp_seq, attempt, last_seen, start_level)
+        self._hellos: OrderedDict[tuple[int, str, int], tuple[int, int, float, int]] = OrderedDict()
+        # subnet -> [level, consecutive_fails_at_level, last_update]
+        self._subnet_levels: OrderedDict[str, list[float]] = OrderedDict()
+
+    @staticmethod
+    def subnet_key(addr: str) -> str:
+        """Group destinations by /24 (IPv4) or /48 (IPv6) so one CDN node pool shares a level."""
+        ip = addr.strip()
+        if ":" in ip:
+            try:
+                return str(ipaddress.ip_network(f"{ip}/48", strict=False))
+            except ValueError:
+                return ip
+        parts = ip.split(".")
+        if len(parts) == 4:
+            return f"{parts[0]}.{parts[1]}.{parts[2]}.0/24"
+        return ip
+
+    def fallback_level(self, addr: str) -> int:
+        """Return the current adaptive strategy level for ``addr``'s subnet (0 = configured)."""
+        entry = self._subnet_levels.get(self.subnet_key(addr))
+        if entry is None:
+            return 0
+        if (time.monotonic() - entry[2]) > self.FALLBACK_LEVEL_TTL_SEC:
+            self._subnet_levels.pop(self.subnet_key(addr), None)
+            return 0
+        return int(entry[0])
+
+    def note_client_hello(
+        self, src_port: int, dst_addr: str, dst_port: int, seq: int
+    ) -> tuple[int, int]:
+        """Record a ClientHello/HTTP request; return ``(attempt, start_level)``.
+
+        ``attempt`` is 1 for a fresh request and grows when the OS retransmits the very same
+        segment (same flow + same TCP seq), i.e. the server never acknowledged it.
+        """
+        key = (src_port, dst_addr, dst_port)
+        now = time.monotonic()
+        entry = self._hellos.get(key)
+        if (
+            entry is not None
+            and entry[0] == seq
+            and (now - entry[2]) <= self.HELLO_RETRANSMIT_WINDOW_SEC
+        ):
+            attempt, start_level = entry[1] + 1, entry[3]
+        else:
+            attempt, start_level = 1, self.fallback_level(dst_addr)
+        self._hellos[key] = (seq, attempt, now, start_level)
+        self._hellos.move_to_end(key)
+        while len(self._hellos) > self._max_flows:
+            self._hellos.popitem(last=False)
+        return attempt, start_level
+
+    def report_fallback_failure(self, addr: str, failed_level: int, *, levels: int) -> int | None:
+        """Count a failed handshake at ``failed_level``; escalate the subnet when the threshold hits.
+
+        Returns the new level when escalation happened, otherwise ``None``.
+        """
+        if levels <= 1:
+            return None
+        subnet = self.subnet_key(addr)
+        now = time.monotonic()
+        entry = self._subnet_levels.get(subnet)
+        if entry is None or (now - entry[2]) > self.FALLBACK_LEVEL_TTL_SEC:
+            entry = [0, 0, now]
+        level = int(entry[0])
+        if failed_level != level:
+            return None
+        entry[1] = int(entry[1]) + 1
+        entry[2] = now
+        new_level: int | None = None
+        if entry[1] >= self.FALLBACK_FAIL_THRESHOLD:
+            new_level = (level + 1) % levels
+            entry[0], entry[1] = new_level, 0
+        self._subnet_levels[subnet] = entry
+        self._subnet_levels.move_to_end(subnet)
+        while len(self._subnet_levels) > self._max_flows:
+            self._subnet_levels.popitem(last=False)
+        return new_level
 
     def mark_tls_flow(self, src_port: int, dst_addr: str, dst_port: int) -> None:
         """Remember a TCP flow that already began as TLS/HTTP so mid-stream records are skipped."""
@@ -395,11 +480,17 @@ class FlowTracker:
         entry = self._flows.get(key)
         if entry is not None:
             count, ts = entry
-            if (now - ts) > self._ttl_sec:
-                count = 0
+            idle = now - ts
             if count >= max_packets:
-                self._flows.move_to_end(key)
-                return False
+                # Exhausted flows stay exhausted while active: refresh the timestamp on every
+                # packet so long-lived MTProto sessions (keepalive pings) never re-arm the desync.
+                if idle <= max(self._ttl_sec, self.EXHAUSTED_IDLE_SEC):
+                    self._flows[key] = (count, now)
+                    self._flows.move_to_end(key)
+                    return False
+                count = 0
+            elif idle > self._ttl_sec:
+                count = 0
             self._flows[key] = (count + 1, now)
             self._flows.move_to_end(key)
             return True
