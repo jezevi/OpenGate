@@ -48,25 +48,52 @@ DEFAULT_EXCLUDED_PROCESSES: tuple[str, ...] = (
 _PROTECTED_RU_EXACT: frozenset[str] = frozenset(
     {
         "vk.com",
+        "vk.me",
         "vkvideo.ru",
         "gosuslugi.ru",
         "sberbank.ru",
+        "sberbank.com",
         "tbank.ru",
+        "tbank-online.com",
         "tinkoff.ru",
         "vtb.ru",
         "alfabank.ru",
         "raiffeisen.ru",
         "gazprombank.ru",
+        "tochka.com",
         "ozon.ru",
+        "ozon.com",
+        "ozon.by",
+        "ozon.kz",
         "wildberries.ru",
+        "paywb.com",
         "yandex.ru",
         "ya.ru",
         "yandex.com",
+        "yandex.net",
+        "yandex.org",
+        "yandexcloud.net",
+        "yastatic.net",
         "kinopoisk.ru",
         "mail.ru",
         "mos.ru",
         "nalog.ru",
         "cbr.ru",
+        "donationalerts.com",
+        "steampowered.com",
+        "steamcommunity.com",
+        "steamusercontent.com",
+        "riotgames.com",
+        "riotcdn.net",
+        "epicgames.com",
+        "epicgames.dev",
+        "microsoft.com",
+        "microsoftonline.com",
+        "msftconnecttest.com",
+        "msftncsi.com",
+        "live.com",
+        "xboxlive.com",
+        "nvidia.com",
     }
 )
 
@@ -218,7 +245,7 @@ def _read_domain_file(path: Path) -> list[str]:
 
 def load_config(config_path: Path) -> AppConfig:
     """Load and validate JSON configuration from ``config_path``."""
-    with config_path.open("r", encoding="utf-8") as fh:
+    with config_path.open("r", encoding="utf-8-sig") as fh:
         raw = json.load(fh)
 
     strategy = str(raw.get("strategy", "zapret_alt2")).strip().lower()

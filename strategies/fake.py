@@ -9,12 +9,14 @@ from typing import Any, Callable
 from strategies.packet_utils import (
     build_tcp_packet,
     build_udp_packet,
+    has_tcp_timestamp,
     parse_tcp_layout,
     parse_udp_layout,
 )
 
-VALID_FAKE_METHODS = frozenset({"bad_checksum", "bad_seq", "low_ttl", "auto_ttl", "both"})
+VALID_FAKE_METHODS = frozenset({"bad_checksum", "bad_seq", "bad_ts", "low_ttl", "auto_ttl", "both"})
 DEFAULT_BAD_ACK_OFFSET = -66_000
+DEFAULT_BAD_TS_DELTA = -600_000
 
 
 @dataclass(frozen=True)
@@ -190,10 +192,18 @@ def send_fake_packet(
     orig_ack = int.from_bytes(raw_bytes[layout.l4_offset + 8 : layout.l4_offset + 12], "big")
 
     corrupt_checksum = fake_method in ("bad_checksum", "both")
-    use_bad_seq = fake_method in ("bad_seq", "both")
-    fake_seq = (orig_seq + seq_offset) & 0xFFFFFFFF if use_bad_seq else orig_seq
-    fake_ack = (orig_ack + ack_offset) & 0xFFFFFFFF if (use_bad_seq and ack_offset) else None
+    use_bad_ts = fake_method == "bad_ts" and has_tcp_timestamp(
+        raw_bytes, layout.l4_offset, layout.header_len
+    )
+    # If bad_ts was requested on a connection without TCP timestamps, fall back to bad_seq
+    # so we never transmit an un-fooled decoy that could corrupt the real TCP stream.
+    use_bad_seq = fake_method in ("bad_seq", "both") or (fake_method == "bad_ts" and not use_bad_ts)
+    eff_seq_offset = -10_000 if (fake_method == "bad_ts" and not use_bad_ts) else seq_offset
+    eff_ack_offset = DEFAULT_BAD_ACK_OFFSET if (fake_method == "bad_ts" and not use_bad_ts) else ack_offset
+    fake_seq = (orig_seq + eff_seq_offset) & 0xFFFFFFFF if use_bad_seq else orig_seq
+    fake_ack = (orig_ack + eff_ack_offset) & 0xFFFFFFFF if (use_bad_seq and eff_ack_offset) else None
     applied_ttl = fake_ttl if fake_method in ("low_ttl", "auto_ttl") else None
+    ts_delta = DEFAULT_BAD_TS_DELTA if use_bad_ts else 0
 
     repeat_count = max(1, int(repeats))
     last_fake_len = 0
@@ -216,6 +226,7 @@ def send_fake_packet(
             ip_id_delta=0 if ip_id_zero else idx,
             ip_id_zero=ip_id_zero,
             ttl=applied_ttl,
+            tcp_ts_delta=ts_delta,
             corrupt_tcp_checksum=corrupt_checksum,
             packet_factory=packet_factory,
         )

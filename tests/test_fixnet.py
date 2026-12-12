@@ -543,7 +543,7 @@ class MainFlowTests(unittest.TestCase):
         self.assertIn("soundcloud.com", cfg.target_domains)
         self.assertIn("speedtest.net", cfg.target_domains)
         self.assertIn("149.154.160.0/20", cfg.telegram_cidrs)
-        self.assertEqual(cfg.quic_mode, "fake")
+        self.assertEqual(cfg.quic_mode, "drop")
         self.assertTrue(cfg.multisplit)
         self.assertTrue(cfg.auto_tune_on_new_network)
         self.assertNotIn("inbound", app_main.build_windivert_filter(cfg))
@@ -588,21 +588,21 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual(len(wd.sent), 10)
         self.assertTrue(any("ip_id_zero=True" in line and "www.youtube.com" in line for line in cm.output))
 
-        # 3) QUIC Initial on UDP:443 -> default quic_mode="fake" sends 11 fake + 1 real
+        # 3) QUIC Initial on UDP:443 -> quic_mode="fake" sends 11 fake + 1 real
         wd.sent.clear()
         quic_pkt = build_ipv4_udp_packet(build_fake_quic_initial(), dst_port=443)
+        cfg_fake_quic = replace(cfg, quic_mode="fake")
         self.assertEqual(
-            app_main.handle_packet(wd, quic_pkt, cfg, tracker, logger, packet_factory=FakePacket),
+            app_main.handle_packet(wd, quic_pkt, cfg_fake_quic, tracker, logger, packet_factory=FakePacket),
             "udp_quic",
         )
         self.assertEqual(len(wd.sent), 12)
 
-        # 3b) When quic_mode="drop" -> drops QUIC Initial so browser uses TCP
+        # 3b) Default quic_mode="drop" -> drops QUIC Initial so browser uses TCP
         wd.sent.clear()
-        cfg_drop_quic = replace(cfg, quic_mode="drop")
         self.assertEqual(
             app_main.handle_packet(
-                wd, quic_pkt, cfg_drop_quic, tracker, logger, packet_factory=FakePacket
+                wd, quic_pkt, cfg, tracker, logger, packet_factory=FakePacket
             ),
             "udp_quic_dropped",
         )
@@ -1742,15 +1742,16 @@ class MainFlowTests(unittest.TestCase):
         wd = MockWinDivert()
         ft = FlowTracker()
         tr = app_main.ProcessTracker(())
+        cfg_fake_quic = replace(cfg, quic_mode="fake")
         quic_pkt = build_ipv4_udp_packet(build_fake_quic_initial(), src_port=58914, dst_port=443)
         self.assertEqual(
-            app_main.handle_packet(wd, quic_pkt, cfg, tr, logging.getLogger("test"), flow_tracker=ft, packet_factory=FakePacket),
+            app_main.handle_packet(wd, quic_pkt, cfg_fake_quic, tr, logging.getLogger("test"), flow_tracker=ft, packet_factory=FakePacket),
             "udp_quic",
         )
         self.assertEqual(len(wd.sent), 12)
         wd.sent.clear()
         self.assertEqual(
-            app_main.handle_packet(wd, quic_pkt, cfg, tr, logging.getLogger("test"), flow_tracker=ft, packet_factory=FakePacket),
+            app_main.handle_packet(wd, quic_pkt, cfg_fake_quic, tr, logging.getLogger("test"), flow_tracker=ft, packet_factory=FakePacket),
             "passthrough",
         )
         self.assertEqual(len(wd.sent), 1)
@@ -1812,6 +1813,131 @@ class MainFlowTests(unittest.TestCase):
         # Other Google nodes that answer keep using the configured strategy
         self.assertEqual(_send(61611, "142.251.153.4"), "zapret_alt2")
         self.assertEqual(_send(61612, "142.251.153.4"), "zapret_alt2")
+
+    def test_v206_audit_fixes_bad_ts_profiles_bom_and_tg_bridge(self) -> None:
+        import socket
+        import struct
+
+        # 1) bad_ts patches RFC 7323 TCP Timestamp option when present, else falls back to bad_seq
+        base_pkt = build_ipv4_tcp_packet(build_fake_client_hello("discord.com"), seq_num=50000)
+        wd_nots = MockWinDivert()
+        res_nots = app_main.send_fake_packet(
+            wd_nots, base_pkt, fake_method="bad_ts", packet_factory=FakePacket
+        )
+        self.assertNotEqual(res_nots.fake_seq, 50000)  # safely fell back to bad_seq
+
+        # Build a packet with TCP Timestamp option (NOP, NOP, Kind=8, Len=10, TSval=1_000_000, TSecr=0)
+        raw_orig = bytearray(base_pkt.raw)
+        tcp_opts = b"\x01\x01\x08\x0a" + struct.pack("!II", 1_000_000, 0)
+        new_tcp_hdr = bytearray(raw_orig[20:40]) + tcp_opts
+        new_tcp_hdr[12] = ((len(new_tcp_hdr) // 4) << 4) | (new_tcp_hdr[12] & 0x0F)
+        ts_raw = bytearray(raw_orig[:20]) + new_tcp_hdr + raw_orig[40:]
+        ts_raw[2:4] = len(ts_raw).to_bytes(2, "big")
+        ts_pkt = FakePacket(ts_raw)
+        wd_ts = MockWinDivert()
+        res_ts = app_main.send_fake_packet(
+            wd_ts, ts_pkt, fake_method="bad_ts", packet_factory=FakePacket
+        )
+        self.assertEqual(res_ts.fake_seq, 50000)  # seq untouched when TS option present
+        sent_raw = bytes(wd_ts.sent[0][0].raw)
+        patched_tsval = struct.unpack("!I", sent_raw[44:48])[0]
+        self.assertEqual(patched_tsval, 400_000)
+
+        # 2) User quic_drop toggle persists into network_profiles.json and isn't reverted on restart,
+        #    and config.json with UTF-8 BOM loads cleanly.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_cfg = Path(tmpdir) / "config.json"
+            bom_bytes = b"\xef\xbb\xbf" + (PROJECT_ROOT / "config.json").read_bytes()
+            tmp_cfg.write_bytes(bom_bytes)
+            cfg_loaded = app_main.load_config(tmp_cfg)
+            self.assertEqual(cfg_loaded.quic_mode, "drop")
+
+            cand = app_autotune.CandidateProfile(
+                name="ALT2",
+                strategy="zapret_alt2",
+                patch={"udp": {"quic_mode": "fake"}},
+            )
+            with patch.object(app_autotune, "get_network_key", return_value="gw:test"):
+                app_autotune.save_network_profile(Path(tmpdir), cand)
+                eng = app_engine.BypassEngine(tmp_cfg, divert_factory=lambda *_: MockWinDivert())
+                bridge = app_gui.DesktopBridge(eng, check_autostart=False)
+                bridge.set_quic_drop(True)
+                app_autotune.apply_saved_network_profile(tmp_cfg)
+                self.assertEqual(
+                    json.loads(tmp_cfg.read_text(encoding="utf-8-sig"))["udp"]["quic_mode"],
+                    "drop",
+                )
+
+                # Selecting fake_split restores auto_ttl defaults; set_lists updates both atomically
+                bridge.set_strategy("fake_split")
+                raw_after = json.loads(tmp_cfg.read_text(encoding="utf-8-sig"))
+                self.assertEqual(raw_after["fake"]["fake_method"], "auto_ttl")
+                st_lists = bridge.set_lists(["example.net"], ["cs2.exe"])
+                self.assertEqual(st_lists["custom_domains"], ["example.net"])
+                self.assertEqual(st_lists["excluded_processes"], ["cs2.exe"])
+
+                # quit_app is idempotent
+                mock_win = MagicMock()
+                mock_tray = MagicMock()
+                bridge.attach_window(mock_win, tray=mock_tray)
+                bridge.quit_app()
+                bridge.quit_app()
+                mock_tray.stop.assert_called_once()
+                mock_win.destroy.assert_called_once()
+
+        # 3) AutoTTLTracker bounds cache size; paths.get_config_path exists; extended RU protection works
+        tracker_ttl = app_autottl.AutoTTLTracker(max_entries=64)
+        for i in range(100):
+            pkt_syn = FakePacket(
+                bytearray(b"\x45\x00\x00\x28\x00\x00\x00\x00\x3a\x06\x00\x00" + bytes([10, 0, i // 256, i % 256]) + b"\x7f\x00\x00\x01" + b"\x00" * 20),
+                direction=1,
+            )
+            pkt_syn.is_outbound = False
+            pkt_syn.src_addr = f"10.0.{i // 256}.{i % 256}"
+            tracker_ttl.observe_inbound_syn_ack(pkt_syn)
+        self.assertLessEqual(len(tracker_ttl._hops_by_ip), 64)
+        self.assertTrue(str(app_paths.get_config_path()).endswith("config.json"))
+        self.assertTrue(app_main.is_protected_ru_domain("store.steampowered.com"))
+        self.assertTrue(app_main.is_protected_ru_domain("yastatic.net"))
+
+        # 4) Fast multi-block AES-256-CTR + vectorized WS mask + exclusive port bind on Windows
+        key = bytes(range(32))
+        iv = bytes(range(16))
+        plain = b"OpenGate-fast-aes-ctr-block-check!" * 20
+        ct = app_tg_ws.aes256_ctr_xor_windows(key, iv, plain, byte_offset=19)
+        self.assertIsNotNone(ct)
+        assert ct is not None
+        rt = app_tg_ws.aes256_ctr_xor_windows(key, iv, ct, byte_offset=19)
+        self.assertEqual(rt, plain)
+        self.assertEqual(app_tg_ws._mask_ws_payload(app_tg_ws._mask_ws_payload(plain, b"\x12\x34\x56\x78"), b"\x12\x34\x56\x78"), plain)
+
+        # Two TelegramWsBridge instances requesting the same port MUST NOT double-bind on Windows
+        b1 = app_tg_ws.TelegramWsBridge(port=0)
+        b1_port = b1.start()
+        b2 = app_tg_ws.TelegramWsBridge(port=b1_port)
+        try:
+            b2_port = b2.start()
+            self.assertNotEqual(b1_port, b2_port)
+        finally:
+            b2.stop()
+            b1.stop()
+
+        # Worker fast-path: after direct WSS fails once, 2nd call goes straight to Worker
+        calls: list[str] = []
+        sentinel = object()
+
+        def _ws_mock(host: str, **kwargs: object) -> object:
+            calls.append(host)
+            if host == "fast.workers.dev":
+                return sentinel
+            raise ConnectionError("blocked")
+
+        b_worker = app_tg_ws.TelegramWsBridge(port=0, worker_getter=lambda: "fast.workers.dev")
+        with patch.object(app_tg_ws.WebSocketClient, "connect", side_effect=_ws_mock):
+            self.assertIs(b_worker._connect_ws(2, is_media=False), sentinel)
+            calls.clear()
+            self.assertIs(b_worker._connect_ws(2, is_media=False), sentinel)
+        self.assertEqual(calls, ["fast.workers.dev"])
 
 
 if __name__ == "__main__":

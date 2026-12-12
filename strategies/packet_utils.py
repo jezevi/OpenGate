@@ -129,6 +129,51 @@ def _apply_ip_updates(
             new_raw[7] = max(1, min(255, int(ttl)))
 
 
+def has_tcp_timestamp(raw: bytes, tcp_off: int, header_len: int) -> bool:
+    """Return True if the TCP header contains a valid RFC 7323 Timestamps option (kind=8)."""
+    pos = tcp_off + 20
+    while pos < header_len:
+        kind = raw[pos]
+        if kind == 0:  # End of Option List
+            return False
+        if kind == 1:  # NOP
+            pos += 1
+            continue
+        if pos + 2 > header_len:
+            return False
+        opt_len = raw[pos + 1]
+        if opt_len < 2 or pos + opt_len > header_len:
+            return False
+        if kind == 8 and opt_len == 10:
+            return True
+        pos += opt_len
+    return False
+
+
+def _patch_tcp_timestamp(raw: bytearray, tcp_off: int, header_len: int, delta: int) -> bool:
+    """Add ``delta`` (mod 2^32) to the TCP Timestamps TSval field if present."""
+    pos = tcp_off + 20
+    while pos < header_len:
+        kind = raw[pos]
+        if kind == 0:
+            return False
+        if kind == 1:
+            pos += 1
+            continue
+        if pos + 2 > header_len:
+            return False
+        opt_len = raw[pos + 1]
+        if opt_len < 2 or pos + opt_len > header_len:
+            return False
+        if kind == 8 and opt_len == 10:
+            ts_val = int.from_bytes(raw[pos + 2 : pos + 6], "big")
+            new_ts = (ts_val + delta) & 0xFFFFFFFF
+            raw[pos + 2 : pos + 6] = new_ts.to_bytes(4, "big")
+            return True
+        pos += opt_len
+    return False
+
+
 def build_tcp_packet(
     template_packet: Any,
     layout: PacketLayout,
@@ -140,6 +185,7 @@ def build_tcp_packet(
     ip_id_zero: bool = False,
     clear_psh: bool = False,
     ttl: int | None = None,
+    tcp_ts_delta: int = 0,
     corrupt_tcp_checksum: bool = False,
     packet_factory: Callable[..., Any] | None = None,
 ) -> Any:
@@ -167,6 +213,8 @@ def build_tcp_packet(
         new_raw[tcp_off + 8 : tcp_off + 12] = (ack_num & 0xFFFFFFFF).to_bytes(4, "big")
     if clear_psh:
         new_raw[tcp_off + 13] &= ~_TCP_FLAG_PSH
+    if tcp_ts_delta:
+        _patch_tcp_timestamp(new_raw, tcp_off, layout.header_len, tcp_ts_delta)
 
     packet = packet_factory(
         raw=new_raw,

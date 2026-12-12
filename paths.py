@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -20,11 +21,39 @@ def get_bundle_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+def _is_dir_writable(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".opengate_write_test"
+        probe.write_bytes(b"")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
 def get_app_dir() -> Path:
-    """Return directory for writable config, logs, and downloaded registry lists."""
+    """Return directory for writable config, logs, and downloaded registry lists.
+
+    Falls back to ``%LOCALAPPDATA%\\OpenGate`` if the frozen executable resides in a
+    read-only directory (e.g. ``Program Files``).
+    """
     if is_frozen():
-        return Path(sys.executable).resolve().parent
+        exe_dir = Path(sys.executable).resolve().parent
+        if _is_dir_writable(exe_dir):
+            return exe_dir
+        local_app = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        if local_app:
+            fallback = Path(local_app) / "OpenGate"
+            if _is_dir_writable(fallback):
+                return fallback
+        return exe_dir
     return Path(__file__).resolve().parent
+
+
+def get_config_path(filename: str = "config.json") -> Path:
+    """Return the path to ``config.json`` in the writable application directory."""
+    return get_app_dir() / filename
 
 
 def ensure_writable_config(filename: str = "config.json") -> Path:

@@ -46,7 +46,16 @@ def _notify_wininet_refresh() -> None:
     if sys.platform != "win32":
         return
     try:
+        import ctypes.wintypes as wintypes
+
         wininet = ctypes.windll.wininet
+        wininet.InternetSetOptionW.argtypes = [
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        wininet.InternetSetOptionW.restype = wintypes.BOOL
         wininet.InternetSetOptionW(None, INTERNET_OPTION_SETTINGS_CHANGED, None, 0)
         wininet.InternetSetOptionW(None, INTERNET_OPTION_REFRESH, None, 0)
     except Exception:

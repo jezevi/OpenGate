@@ -73,8 +73,17 @@ def snapshot_process_names() -> set[str]:
     if sys.platform != "win32":
         return set()
     k32 = ctypes.windll.kernel32
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32FirstW.restype = wintypes.BOOL
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32NextW.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
     snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
-    invalid = ctypes.c_void_p(-1).value
+    invalid = wintypes.HANDLE(-1).value
     if not snap or snap == invalid:
         return set()
 
@@ -118,15 +127,29 @@ def detect_active_anticheats(
 
 
 def unload_windivert_driver(
-    service_names: tuple[str, ...] = ("WinDivert", "WinDivert1.4"),
+    service_names: tuple[str, ...] = ("WinDivert", "WinDivert1.4", "WinDivert14"),
 ) -> list[str]:
     """Stop and unregister stopped WinDivert kernel services so no driver lingers in memory."""
     if sys.platform != "win32":
         return []
 
     advapi32 = ctypes.windll.advapi32
+    advapi32.OpenSCManagerW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
     advapi32.OpenSCManagerW.restype = ctypes.c_void_p
+    advapi32.OpenServiceW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, wintypes.DWORD]
     advapi32.OpenServiceW.restype = ctypes.c_void_p
+    advapi32.QueryServiceStatus.argtypes = [ctypes.c_void_p, ctypes.POINTER(_SERVICE_STATUS)]
+    advapi32.QueryServiceStatus.restype = wintypes.BOOL
+    advapi32.ControlService.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_SERVICE_STATUS),
+    ]
+    advapi32.ControlService.restype = wintypes.BOOL
+    advapi32.DeleteService.argtypes = [ctypes.c_void_p]
+    advapi32.DeleteService.restype = wintypes.BOOL
+    advapi32.CloseServiceHandle.argtypes = [ctypes.c_void_p]
+    advapi32.CloseServiceHandle.restype = wintypes.BOOL
 
     scm = advapi32.OpenSCManagerW(None, None, _SC_MANAGER_CONNECT)
     if not scm:

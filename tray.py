@@ -163,6 +163,96 @@ def set_autostart_enabled(enabled: bool, target_cmd: str) -> tuple[bool, str]:
         return False, f"Ошибка планировщика задач: {exc}"
 
 
+def _configure_win32_apis() -> tuple[Any, Any, Any]:
+    """Configure explicit 64-bit-safe ctypes signatures for Win32 tray calls."""
+    user32 = ctypes.windll.user32
+    shell32 = ctypes.windll.shell32
+    kernel32 = ctypes.windll.kernel32
+
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = _LRESULT
+    user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterWindowMessageW.restype = wintypes.UINT
+    user32.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+    user32.RegisterClassExW.restype = wintypes.ATOM
+    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    user32.UnregisterClassW.restype = wintypes.BOOL
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        wintypes.HMENU,
+        wintypes.HINSTANCE,
+        wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.PostQuitMessage.restype = None
+    user32.GetMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG),
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.UINT,
+    ]
+    user32.GetMessageW.restype = ctypes.c_int
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.TranslateMessage.restype = wintypes.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.restype = _LRESULT
+    user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.LoadImageW.restype = wintypes.HANDLE
+    user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    user32.LoadIconW.restype = wintypes.HICON
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+    user32.CreatePopupMenu.argtypes = []
+    user32.CreatePopupMenu.restype = wintypes.HMENU
+    user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+    user32.AppendMenuW.restype = wintypes.BOOL
+    user32.TrackPopupMenu.argtypes = [
+        wintypes.HMENU,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        ctypes.c_void_p,
+    ]
+    user32.TrackPopupMenu.restype = wintypes.BOOL
+    user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    user32.DestroyMenu.restype = wintypes.BOOL
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+
+    shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+    shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+    return user32, shell32, kernel32
+
+
 class WindowsTrayIcon:
     """Minimal native Win32 system tray icon running on its own message thread."""
 
@@ -182,9 +272,11 @@ class WindowsTrayIcon:
         self._on_toggle = on_toggle
         self._on_exit = on_exit
         self._is_running = is_running
+        self._lock = threading.Lock()
         self._hwnd: int | None = None
         self._hicon: int | None = None
         self._hicon_active: int | None = None
+        self._owned_icons: list[int] = []
         self._last_running: bool | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
@@ -202,26 +294,29 @@ class WindowsTrayIcon:
         self._ready.wait(timeout=2.0)
 
     def update_tooltip(self, running: bool) -> None:
-        if sys.platform != "win32" or not self._hwnd or self._nid is None:
+        if sys.platform != "win32":
             return
         state_bool = bool(running)
-        if self._last_running is state_bool:
-            return
-        self._last_running = state_bool
-        try:
-            tip = "OpenGate — Обход активен" if state_bool else "OpenGate — Отключено"
-            flags = _NIF_TIP
-            if state_bool and self._hicon_active:
-                self._nid.hIcon = self._hicon_active
-                flags |= _NIF_ICON
-            elif self._hicon:
-                self._nid.hIcon = self._hicon
-                flags |= _NIF_ICON
-            self._nid.uFlags = flags
-            self._nid.szTip = tip[:127]
-            ctypes.windll.shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(self._nid))
-        except Exception:
-            pass
+        with self._lock:
+            if not self._hwnd or self._nid is None:
+                return
+            if self._last_running is state_bool:
+                return
+            self._last_running = state_bool
+            try:
+                tip = "OpenGate — Обход активен" if state_bool else "OpenGate — Отключено"
+                flags = _NIF_TIP
+                if state_bool and self._hicon_active:
+                    self._nid.hIcon = self._hicon_active
+                    flags |= _NIF_ICON
+                elif self._hicon:
+                    self._nid.hIcon = self._hicon
+                    flags |= _NIF_ICON
+                self._nid.uFlags = flags
+                self._nid.szTip = tip[:127]
+                ctypes.windll.shell32.Shell_NotifyIconW(_NIM_MODIFY, ctypes.byref(self._nid))
+            except Exception:
+                pass
 
     def stop(self) -> None:
         if self._stopped or sys.platform != "win32":
@@ -278,11 +373,8 @@ class WindowsTrayIcon:
             threading.Thread(target=self._on_exit, daemon=True).start()
 
     def _run_loop(self) -> None:
-        user32 = ctypes.windll.user32
-        shell32 = ctypes.windll.shell32
-        kernel32 = ctypes.windll.kernel32
-        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-        user32.DefWindowProcW.restype = _LRESULT
+        user32, shell32, kernel32 = _configure_win32_apis()
+        wm_taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
 
         hinst = kernel32.GetModuleHandleW(None)
         cls_name = f"OpenGateTray_{id(self)}"
@@ -296,12 +388,21 @@ class WindowsTrayIcon:
                 if ev == _WM_RBUTTONUP:
                     self._show_menu(hwnd)
                     return 0
+            elif wm_taskbar_created and msg == wm_taskbar_created:
+                # Explorer restarted — re-register tray icon so it does not vanish.
+                with self._lock:
+                    if self._nid is not None:
+                        self._nid.uFlags = _NIF_MESSAGE | _NIF_ICON | _NIF_TIP
+                        shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(self._nid))
+                return 0
             elif msg == _WM_CLOSE:
                 user32.DestroyWindow(hwnd)
                 return 0
             elif msg == _WM_DESTROY:
-                if self._nid is not None:
-                    shell32.Shell_NotifyIconW(_NIM_DELETE, ctypes.byref(self._nid))
+                with self._lock:
+                    if self._nid is not None:
+                        shell32.Shell_NotifyIconW(_NIM_DELETE, ctypes.byref(self._nid))
+                        self._nid = None
                 user32.PostQuitMessage(0)
                 return 0
             return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -318,8 +419,10 @@ class WindowsTrayIcon:
             self._ready.set()
             return
 
+        # Hidden top-level window (style=0, parent=None) so it receives TaskbarCreated broadcasts
+        # without appearing in the taskbar or Alt+Tab.
         hwnd = user32.CreateWindowExW(
-            0, cls_name, cls_name, 0, 0, 0, 0, 0, _HWND_MESSAGE, None, hinst, None
+            0, cls_name, cls_name, 0, 0, 0, 0, 0, None, None, hinst, None
         )
         if not hwnd:
             user32.UnregisterClassW(cls_name, hinst)
@@ -333,7 +436,7 @@ class WindowsTrayIcon:
         def _load_tray_icon(path: Path | None) -> int | None:
             if path is None or not path.is_file():
                 return None
-            return user32.LoadImageW(
+            handle = user32.LoadImageW(
                 None,
                 str(path),
                 _IMAGE_ICON,
@@ -341,10 +444,13 @@ class WindowsTrayIcon:
                 cy_sm,
                 _LR_LOADFROMFILE,
             )
+            if handle:
+                self._owned_icons.append(handle)
+            return handle or None
 
         hicon = _load_tray_icon(self._icon_path)
         if not hicon:
-            hicon = user32.LoadIconW(None, _IDI_APPLICATION)
+            hicon = user32.LoadIconW(None, ctypes.c_void_p(_IDI_APPLICATION))
         self._hicon = hicon
         self._hicon_active = _load_tray_icon(self._active_icon_path) or hicon
 
@@ -356,8 +462,9 @@ class WindowsTrayIcon:
         nid.uCallbackMessage = _WM_TRAY
         nid.hIcon = hicon
         nid.szTip = "OpenGate — Отключено"
-        self._nid = nid
-        shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid))
+        with self._lock:
+            self._nid = nid
+            shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid))
         self._ready.set()
 
         msg = wintypes.MSG()
@@ -365,5 +472,12 @@ class WindowsTrayIcon:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
-        self._hwnd = None
+        with self._lock:
+            self._hwnd = None
+            for handle in self._owned_icons:
+                try:
+                    user32.DestroyIcon(handle)
+                except Exception:
+                    pass
+            self._owned_icons.clear()
         user32.UnregisterClassW(cls_name, hinst)

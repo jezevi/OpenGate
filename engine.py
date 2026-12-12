@@ -17,11 +17,13 @@ import main as core_main
 from anticheat import detect_active_anticheats, unload_windivert_driver
 from autotune import (
     CandidateProfile,
+    _write_json_atomic,
     apply_saved_network_profile,
     download_rkn_registry,
     get_network_key,
     run_autotune,
     save_network_profile,
+    update_saved_network_profile_patch,
 )
 from autottl import AutoTTLTracker
 from diagnostics import (
@@ -182,6 +184,24 @@ STRATEGY_META: tuple[dict[str, str], ...] = (
 )
 
 
+STRATEGY_DEFAULTS: dict[str, dict[str, Any]] = {
+    "zapret_alt2": {
+        "zapret_alt2": {"fake_method": "bad_seq", "seqovl": 681, "repeats": 8, "disorder": False},
+    },
+    "multisplit": {
+        "split": {"split_offset_in_sni": 1, "disorder": True, "multisplit": True},
+    },
+    "fake_split": {
+        "autottl_delta": 2,
+        "fake": {"fake_sni": "www.google.com", "fake_method": "auto_ttl", "repeats": 4, "ack_offset": -66000},
+        "split": {"split_offset_in_sni": 1, "disorder": True, "multisplit": True},
+    },
+    "split": {
+        "split": {"split_offset_in_sni": 1, "disorder": False, "multisplit": False},
+    },
+}
+
+
 class RingLogHandler(logging.Handler):
     """Stores recent formatted log lines in memory and flushes ``log_file`` asynchronously."""
 
@@ -313,6 +333,10 @@ class BypassEngine:
         self._udp_bypassed = 0
         self._passthrough = 0
         self._cached_domain_count: int | None = None
+        self._raw_cfg_cache: tuple[int, dict[str, Any]] | None = None
+        self._sys_proxy_cache: tuple[float, dict[str, Any]] | None = None
+        self._anticheat_cache: tuple[float, tuple[list[str], list[str]]] | None = None
+        self._on_state_change: Callable[[bool], None] | None = None
         self._tg_bridge = TelegramWsBridge(
             port=1445,
             logger=self._logger,
@@ -321,6 +345,18 @@ class BypassEngine:
 
         self._ensure_services_in_config()
 
+    def set_on_state_change(self, callback: Callable[[bool], None] | None) -> None:
+        """Register a lightweight callback invoked when running state flips."""
+        self._on_state_change = callback
+
+    def _notify_state_change(self, running: bool) -> None:
+        cb = self._on_state_change
+        if cb is not None:
+            try:
+                cb(running)
+            except Exception:
+                pass
+
     def _get_tg_worker_from_config(self) -> str:
         try:
             return str(self._read_raw_config().get("tg_ws_worker", "") or "")
@@ -328,13 +364,27 @@ class BypassEngine:
             return ""
 
     def _read_raw_config(self) -> dict[str, Any]:
-        with self.config_path.open("r", encoding="utf-8") as fh:
-            return json.load(fh)
+        try:
+            mtime_ns = self.config_path.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = -1
+        cached = self._raw_cfg_cache
+        if cached is not None and cached[0] == mtime_ns and mtime_ns != -1:
+            return json.loads(json.dumps(cached[1]))
+        with self.config_path.open("r", encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+        if mtime_ns != -1:
+            self._raw_cfg_cache = (mtime_ns, data)
+        return json.loads(json.dumps(data))
 
     def _write_raw_config(self, data: dict[str, Any]) -> None:
-        with self.config_path.open("w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, ensure_ascii=False)
-            fh.write("\n")
+        self._raw_cfg_cache = None
+        _write_json_atomic(self.config_path, data)
+        try:
+            mtime_ns = self.config_path.stat().st_mtime_ns
+            self._raw_cfg_cache = (mtime_ns, json.loads(json.dumps(data)))
+        except OSError:
+            pass
 
     def _ensure_services_in_config(self) -> None:
         raw = self._read_raw_config()
@@ -446,18 +496,34 @@ class BypassEngine:
                     raw.get("excluded_processes", core_main.DEFAULT_EXCLUDED_PROCESSES)
                 ),
                 "minimize_to_tray": bool(raw.get("minimize_to_tray", True)),
-                "system_proxy": (
-                    inspect_windows_system_proxy()
-                    if self._divert_factory is None
-                    else {"enabled": False, "server": "", "local_alive": None}
-                ),
+                "system_proxy": self._system_proxy_state(),
                 "diagnostics": self._last_diagnostics,
                 "anticheat": self._anticheat_state(raw),
                 "logs": self._ring_handler.get_lines()[-40:],
             }
 
-    def _anticheat_state(self, raw: dict[str, Any]) -> dict[str, Any]:
-        strict, advisory = detect_active_anticheats() if self._divert_factory is None else ([], [])
+    def _system_proxy_state(self, *, force: bool = False) -> dict[str, Any]:
+        if self._divert_factory is not None:
+            return {"enabled": False, "server": "", "local_alive": None}
+        now = time.monotonic()
+        cached = self._sys_proxy_cache
+        if not force and cached is not None and (now - cached[0]) < 5.0:
+            return dict(cached[1])
+        info = inspect_windows_system_proxy()
+        self._sys_proxy_cache = (now, dict(info))
+        return info
+
+    def _anticheat_state(self, raw: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
+        if self._divert_factory is not None:
+            strict, advisory = [], []
+        else:
+            now = time.monotonic()
+            cached = self._anticheat_cache
+            if not force and cached is not None and (now - cached[0]) < 4.0:
+                strict, advisory = list(cached[1][0]), list(cached[1][1])
+            else:
+                strict, advisory = detect_active_anticheats()
+                self._anticheat_cache = (now, (list(strict), list(advisory)))
         return {
             "auto_pause": bool(raw.get("auto_pause_anticheat", True)),
             "strict": strict,
@@ -486,9 +552,17 @@ class BypassEngine:
                 if strategy not in core_main.VALID_STRATEGIES:
                     raise ValueError(f"Invalid strategy: {strategy}")
                 raw["strategy"] = strategy
+                defaults_patch = STRATEGY_DEFAULTS.get(strategy, {})
+                for section, vals in defaults_patch.items():
+                    if isinstance(vals, dict):
+                        sec = dict(raw.get(section, {}))
+                        sec.update(vals)
+                        raw[section] = sec
+                    else:
+                        raw[section] = vals
                 save_network_profile(
                     self.config_path.parent,
-                    CandidateProfile(name=strategy, strategy=strategy, patch={}),
+                    CandidateProfile(name=strategy, strategy=strategy, patch=defaults_patch),
                 )
 
             if custom_domains is not None:
@@ -516,11 +590,18 @@ class BypassEngine:
                 udp_cfg = dict(raw.get("udp", {}))
                 udp_cfg["enabled"] = bool(udp_enabled)
                 raw["udp"] = udp_cfg
+                update_saved_network_profile_patch(
+                    self.config_path.parent, "udp", {"enabled": bool(udp_enabled)}
+                )
 
             if quic_drop is not None:
                 udp_cfg = dict(raw.get("udp", {}))
-                udp_cfg["quic_mode"] = "drop" if quic_drop else "fake"
+                mode = "drop" if quic_drop else "fake"
+                udp_cfg["quic_mode"] = mode
                 raw["udp"] = udp_cfg
+                update_saved_network_profile_patch(
+                    self.config_path.parent, "udp", {"quic_mode": mode}
+                )
 
             if auto_pause_anticheat is not None:
                 raw["auto_pause_anticheat"] = bool(auto_pause_anticheat)
@@ -551,7 +632,7 @@ class BypassEngine:
 
         if was_running:
             self.stop()
-            self.start()
+            self.start(skip_profile_apply=True)
 
         return self.get_state()
 
@@ -565,6 +646,7 @@ class BypassEngine:
 
         applied = apply_saved_network_profile(self.config_path)
         if applied is not None:
+            self._raw_cfg_cache = None
             self._logger.info("Профиль для сети (%s): %s", get_network_key(), applied)
             return
 
@@ -573,19 +655,23 @@ class BypassEngine:
         self._last_autotune = "Первичный подбор под сеть..."
         try:
             res = run_autotune(self.config_path, logger=self._logger)
+            self._raw_cfg_cache = None
             if res.success:
                 self._last_autotune = f"Авто-профиль: {res.selected_name}"
                 self._logger.info("Автоподбор выбрал: %s", res.selected_name)
         finally:
             self._autotuning = False
 
-    def start(self) -> dict[str, Any]:
+    def start(self, *, skip_profile_apply: bool = False) -> dict[str, Any]:
         """Start the WinDivert background worker thread."""
         with self._lock:
-            if self._running:
+            if self._running or self._autotuning:
                 return self.get_state()
 
-            self._maybe_prepare_network_profile()
+            if not skip_profile_apply:
+                self._maybe_prepare_network_profile()
+            self._sys_proxy_cache = None
+            self._anticheat_cache = None
             raw = self._read_raw_config()
             want_tg_bridge = bool(raw.get("services", {}).get("telegram", True)) and bool(
                 raw.get("tg_ws_enabled", True)
@@ -666,8 +752,13 @@ class BypassEngine:
                     if is_real_divert and sys.platform == "win32":
                         try:
                             import ctypes
+                            import ctypes.wintypes as wintypes
 
                             k32 = ctypes.windll.kernel32
+                            k32.GetCurrentThread.argtypes = []
+                            k32.GetCurrentThread.restype = wintypes.HANDLE
+                            k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+                            k32.SetThreadPriority.restype = wintypes.BOOL
                             k32.SetThreadPriority(k32.GetCurrentThread(), 1)
                         except Exception:
                             pass
@@ -684,9 +775,13 @@ class BypassEngine:
                                     excluded_tracker.refresh(force=True)
                                 if tracker.enabled:
                                     tracker.refresh(force=True)
-                                if config.auto_pause_anticheat and (tick % 3 == 0):
-                                    strict_ac, _ = detect_active_anticheats()
-                                    if strict_ac:
+                                if tick % 3 == 0:
+                                    strict_ac, advisory_ac = detect_active_anticheats()
+                                    self._anticheat_cache = (
+                                        time.monotonic(),
+                                        (list(strict_ac), list(advisory_ac)),
+                                    )
+                                    if config.auto_pause_anticheat and strict_ac:
                                         ac_names = ", ".join(strict_ac)
                                         ac_stop_reason.append(
                                             f"Авто-пауза: обнаружен {ac_names}, драйвер WinDivert выгружен."
@@ -711,6 +806,7 @@ class BypassEngine:
                             except Exception:
                                 pass
                         self._running = True
+                        self._notify_state_change(True)
                         if want_tg_bridge:
                             try:
                                 self._tg_bridge.start()
@@ -734,20 +830,28 @@ class BypassEngine:
                             except TimeoutError:
                                 continue
 
-                            action = core_main.handle_packet(
-                                win_divert,
-                                packet,
-                                config,
-                                tracker,
-                                self._logger,
-                                patterns=patterns,
-                                autottl=autottl,
-                                target_matcher=target_matcher,
-                                zero_ip_matcher=zero_ip_matcher,
-                                telegram_ip_matcher=telegram_ip_matcher,
-                                flow_tracker=flow_tracker,
-                                excluded_tracker=excluded_tracker,
-                            )
+                            try:
+                                action = core_main.handle_packet(
+                                    win_divert,
+                                    packet,
+                                    config,
+                                    tracker,
+                                    self._logger,
+                                    patterns=patterns,
+                                    autottl=autottl,
+                                    target_matcher=target_matcher,
+                                    zero_ip_matcher=zero_ip_matcher,
+                                    telegram_ip_matcher=telegram_ip_matcher,
+                                    flow_tracker=flow_tracker,
+                                    excluded_tracker=excluded_tracker,
+                                )
+                            except Exception as pkt_exc:
+                                self._logger.debug("Ошибка обработки пакета: %s", pkt_exc)
+                                try:
+                                    win_divert.send(packet, recalculate_checksum=False)
+                                except Exception:
+                                    pass
+                                action = "passthrough"
                             if action == "passthrough":
                                 self._passthrough += 1
                             elif action.startswith("udp_"):
@@ -770,10 +874,12 @@ class BypassEngine:
                     if bg_thread is not None and bg_thread.is_alive():
                         bg_thread.join(timeout=1.0)
                     self._running = False
+                    self._started_at = None
                     self._tg_bridge.stop()
                     self._ring_handler.flush()
                     if self._divert_factory is None and core_main.is_admin_windows():
                         unload_windivert_driver()
+                    self._notify_state_change(False)
                     ready_event.set()
                     self._logger.info("Обход остановлен.")
 
@@ -795,17 +901,21 @@ class BypassEngine:
 
         self._tg_bridge.stop()
 
-        if worker is not None and worker.is_alive():
-            worker.join(timeout=2.0)
+        worker_cleaned = False
+        if worker is not None:
+            if worker.is_alive():
+                worker.join(timeout=2.5)
+            worker_cleaned = not worker.is_alive()
 
         with self._lock:
             self._running = False
             self._worker = None
             self._started_at = None
 
-        if self._divert_factory is None and core_main.is_admin_windows():
+        if not worker_cleaned and self._divert_factory is None and core_main.is_admin_windows():
             unload_windivert_driver()
 
+        self._notify_state_change(False)
         return self.get_state()
 
     def clear_logs(self) -> dict[str, Any]:
@@ -831,7 +941,7 @@ class BypassEngine:
 
         if ok and was_running:
             self.stop()
-            self.start()
+            self.start(skip_profile_apply=True)
 
         return self.get_state()
 
@@ -869,9 +979,10 @@ class BypassEngine:
         finally:
             with self._lock:
                 self._autotuning = False
+                self._raw_cfg_cache = None
 
         if was_running:
-            self.start()
+            self.start(skip_profile_apply=True)
 
         return self.get_state()
 
@@ -881,6 +992,8 @@ class BypassEngine:
         report = run_network_diagnostics(worker_host=worker)
         with self._lock:
             self._last_diagnostics = report
+            if "system_proxy" in report:
+                self._sys_proxy_cache = (time.monotonic(), dict(report["system_proxy"]))
             s = report["summary"]
             self._logger.info(
                 "Диагностика сети: OK=%d, DPI-блок=%d, IP-блок=%d",
@@ -894,6 +1007,7 @@ class BypassEngine:
         """Disable a stale Windows WinINET system proxy and refresh state."""
         res = disable_windows_system_proxy()
         with self._lock:
+            self._sys_proxy_cache = None
             if res.get("fixed"):
                 self._last_autotune = (
                     "Системный прокси Windows отключён (если Steam уже был открыт — перезапустите его)"
@@ -936,7 +1050,12 @@ class BypassEngine:
 
         with self._lock:
             if not self._tg_bridge.running:
-                self._tg_bridge.start()
+                try:
+                    self._tg_bridge.start()
+                except OSError as exc:
+                    self._last_error = f"Не удалось запустить Telegram WS-мост: {exc}"
+                    self._logger.warning(self._last_error)
+                    return self.get_state()
             url = self._tg_bridge.proxy_url
             port = self._tg_bridge.port
             self._last_autotune = (

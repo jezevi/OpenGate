@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import threading
 from typing import Any
 
@@ -20,12 +21,21 @@ def estimate_hop_distance(observed_ttl: int) -> int:
 class AutoTTLTracker:
     """Thread-safe cache mapping remote server IP -> inferred hop distance & decoy TTL."""
 
-    def __init__(self, *, delta: int = 2, min_ttl: int = 2, max_ttl: int = 12, fallback_ttl: int = 4) -> None:
+    def __init__(
+        self,
+        *,
+        delta: int = 2,
+        min_ttl: int = 2,
+        max_ttl: int = 12,
+        fallback_ttl: int = 4,
+        max_entries: int = 4096,
+    ) -> None:
         self.delta = max(1, int(delta))
         self.min_ttl = min_ttl
         self.max_ttl = max_ttl
         self.fallback_ttl = fallback_ttl
-        self._hops_by_ip: dict[str, int] = {}
+        self._max_entries = max(64, int(max_entries))
+        self._hops_by_ip: OrderedDict[str, int] = OrderedDict()
         self._lock = threading.Lock()
 
     def observe_inbound_syn_ack(self, packet: Any) -> int | None:
@@ -52,6 +62,9 @@ class AutoTTLTracker:
         hops = estimate_hop_distance(ttl)
         with self._lock:
             self._hops_by_ip[src_addr] = hops
+            self._hops_by_ip.move_to_end(src_addr)
+            while len(self._hops_by_ip) > self._max_entries:
+                self._hops_by_ip.popitem(last=False)
         return self._compute_decoy_ttl(hops)
 
     def get_decoy_ttl(self, dst_addr: str) -> int:

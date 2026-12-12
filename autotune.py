@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import ctypes.wintypes as wintypes
 import json
 import logging
+import os
 import shutil
 import socket
 import ssl
 import struct
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -125,6 +128,15 @@ CANDIDATE_PROFILES: tuple[CandidateProfile, ...] = (
             "udp": {"quic_mode": "drop"},
         },
     ),
+    CandidateProfile(
+        name="Fake + Split (Bad-TS + Disorder)",
+        strategy="fake_split",
+        patch={
+            "fake": {"fake_sni": "www.google.com", "fake_method": "bad_ts", "repeats": 6},
+            "split": {"split_offset_in_sni": 1, "disorder": True, "multisplit": True},
+            "udp": {"quic_mode": "drop"},
+        },
+    ),
 )
 
 
@@ -160,14 +172,39 @@ class _MIB_IPFORWARDROW(ctypes.Structure):
     ]
 
 
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    """Atomically write JSON to ``path`` so crashes never leave a truncated config."""
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def get_network_key() -> str:
     """Return a short identifier for the active Windows gateway/interface."""
     if sys.platform != "win32":
         return "default"
     try:
+        iphlpapi = ctypes.windll.iphlpapi
+        iphlpapi.GetBestRoute.argtypes = [
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(_MIB_IPFORWARDROW),
+        ]
+        iphlpapi.GetBestRoute.restype = wintypes.DWORD
         row = _MIB_IPFORWARDROW()
         dest = struct.unpack("<I", socket.inet_aton("8.8.8.8"))[0]
-        rc = ctypes.windll.iphlpapi.GetBestRoute(dest, 0, ctypes.byref(row))
+        rc = iphlpapi.GetBestRoute(dest, 0, ctypes.byref(row))
         if rc == 0:
             gw = socket.inet_ntoa(struct.pack("<I", row.dwForwardNextHop))
             return f"{gw}#{row.dwForwardIfIndex}"
@@ -200,13 +237,17 @@ def default_tls_probe(host: str, port: int = 443, timeout: float = 2.2) -> tuple
             return False, (time.perf_counter() - start) * 1000.0
 
     for fam, ip in addrs[:2]:
+        sock = socket.socket(fam, socket.SOCK_STREAM)
         try:
-            sock = socket.socket(fam, socket.SOCK_STREAM)
             sock.settimeout(timeout)
             sock.connect((ip, port))
             with ctx.wrap_socket(sock, server_hostname=host):
                 return True, (time.perf_counter() - start) * 1000.0
         except OSError:
+            try:
+                sock.close()
+            except OSError:
+                pass
             continue
 
     return False, (time.perf_counter() - start) * 1000.0
@@ -236,7 +277,7 @@ def run_autotune(
 ) -> AutoTuneResult:
     """Test candidate profiles against live targets and save the best working one."""
     probe = probe_fn or default_tls_probe
-    raw_base = json.loads(config_path.read_text(encoding="utf-8"))
+    raw_base = json.loads(config_path.read_text(encoding="utf-8-sig"))
     probe_domains = list(dict.fromkeys([*raw_base.get("target_domains", []), *probe_hosts]))
 
     best_candidate: CandidateProfile | None = None
@@ -310,7 +351,7 @@ def run_autotune(
                             telegram_ip_matcher=tg_matcher,
                             flow_tracker=flow_tracker,
                         )
-            except wd_errors as exc:
+            except Exception as exc:
                 worker_err.append(str(exc))
                 ready_ev.set()
 
@@ -358,10 +399,7 @@ def run_autotune(
 
     if best_candidate is not None:
         final_raw = _apply_candidate_to_raw(raw_base, best_candidate)
-        config_path.write_text(
-            json.dumps(final_raw, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        _write_json_atomic(config_path, final_raw)
         save_network_profile(config_path.parent, best_candidate)
         return AutoTuneResult(
             success=True,
@@ -388,7 +426,7 @@ def save_network_profile(app_dir: Path, candidate: CandidateProfile) -> None:
     """Remember the winning profile for the current network gateway."""
     prof_path = app_dir / "network_profiles.json"
     try:
-        data = json.loads(prof_path.read_text(encoding="utf-8")) if prof_path.is_file() else {}
+        data = json.loads(prof_path.read_text(encoding="utf-8-sig")) if prof_path.is_file() else {}
     except Exception:
         data = {}
     data[get_network_key()] = {
@@ -396,7 +434,29 @@ def save_network_profile(app_dir: Path, candidate: CandidateProfile) -> None:
         "strategy": candidate.strategy,
         "patch": candidate.patch,
     }
-    prof_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_json_atomic(prof_path, data)
+
+
+def update_saved_network_profile_patch(app_dir: Path, section: str, values: dict[str, Any]) -> None:
+    """Merge user setting overrides (e.g. ``udp.quic_mode``) into the saved network profile."""
+    prof_path = app_dir / "network_profiles.json"
+    if not prof_path.is_file():
+        return
+    try:
+        data = json.loads(prof_path.read_text(encoding="utf-8-sig"))
+        key = get_network_key()
+        entry = data.get(key)
+        if not isinstance(entry, dict):
+            return
+        patch = dict(entry.get("patch", {}))
+        sec = dict(patch.get(section, {})) if isinstance(patch.get(section), dict) else {}
+        sec.update(values)
+        patch[section] = sec
+        entry["patch"] = patch
+        data[key] = entry
+        _write_json_atomic(prof_path, data)
+    except Exception:
+        pass
 
 
 def apply_saved_network_profile(config_path: Path) -> str | None:
@@ -405,7 +465,7 @@ def apply_saved_network_profile(config_path: Path) -> str | None:
     if not prof_path.is_file():
         return None
     try:
-        data = json.loads(prof_path.read_text(encoding="utf-8"))
+        data = json.loads(prof_path.read_text(encoding="utf-8-sig"))
         entry = data.get(get_network_key())
         if not isinstance(entry, dict) or "strategy" not in entry:
             return None
@@ -414,11 +474,9 @@ def apply_saved_network_profile(config_path: Path) -> str | None:
             strategy=str(entry["strategy"]),
             patch=dict(entry.get("patch", {})),
         )
-        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        raw = json.loads(config_path.read_text(encoding="utf-8-sig"))
         updated = _apply_candidate_to_raw(raw, cand)
-        config_path.write_text(
-            json.dumps(updated, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        _write_json_atomic(config_path, updated)
         return cand.name
     except Exception:
         return None

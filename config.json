@@ -184,7 +184,7 @@
   },
   "fake": {
     "fake_sni": "www.google.com",
-    "fake_method": "bad_checksum",
+    "fake_method": "auto_ttl",
     "fake_ttl": 4,
     "seq_offset": 10000000,
     "ack_offset": -66000,
@@ -192,7 +192,7 @@
   },
   "udp": {
     "enabled": true,
-    "quic_mode": "fake",
+    "quic_mode": "drop",
     "quic_ports": [
       443
     ],

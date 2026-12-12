@@ -21,6 +21,7 @@ import ssl
 import struct
 import sys
 import threading
+import time
 import urllib.parse
 from typing import Any, Callable
 
@@ -60,6 +61,83 @@ _DC_IPV6_NETS: tuple[tuple[ipaddress.IPv6Network, int], ...] = (
 )
 
 
+def _xor_bytes(data: bytes, keystream: bytes) -> bytes:
+    """Fast stdlib bytewise XOR of equal-length ``data`` and ``keystream``."""
+    n = len(data)
+    if n == 0:
+        return b""
+    return (
+        int.from_bytes(data, "little") ^ int.from_bytes(keystream[:n], "little")
+    ).to_bytes(n, "little")
+
+
+def _mask_ws_payload(payload: bytes, mask_key: bytes) -> bytes:
+    """Fast RFC-6455 4-byte repeating-key XOR mask using stdlib big-int XOR."""
+    n = len(payload)
+    if n == 0:
+        return b""
+    repeated = (mask_key * ((n + 3) // 4))[:n]
+    return _xor_bytes(payload, repeated)
+
+
+_BCRYPT_CONFIGURED = False
+
+
+def _get_bcrypt() -> Any | None:
+    global _BCRYPT_CONFIGURED
+    try:
+        bcrypt = ctypes.windll.bcrypt
+    except Exception:
+        return None
+    if not _BCRYPT_CONFIGURED:
+        bcrypt.BCryptOpenAlgorithmProvider.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.ULONG,
+        ]
+        bcrypt.BCryptOpenAlgorithmProvider.restype = ctypes.c_long
+        bcrypt.BCryptSetProperty.argtypes = [
+            ctypes.c_void_p,
+            wintypes.LPCWSTR,
+            ctypes.c_char_p,
+            wintypes.ULONG,
+            wintypes.ULONG,
+        ]
+        bcrypt.BCryptSetProperty.restype = ctypes.c_long
+        bcrypt.BCryptImportKey.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.LPCWSTR,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.c_char_p,
+            wintypes.ULONG,
+            wintypes.ULONG,
+        ]
+        bcrypt.BCryptImportKey.restype = ctypes.c_long
+        bcrypt.BCryptEncrypt.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.POINTER(wintypes.ULONG),
+            wintypes.ULONG,
+        ]
+        bcrypt.BCryptEncrypt.restype = ctypes.c_long
+        bcrypt.BCryptDestroyKey.argtypes = [ctypes.c_void_p]
+        bcrypt.BCryptDestroyKey.restype = ctypes.c_long
+        bcrypt.BCryptCloseAlgorithmProvider.argtypes = [ctypes.c_void_p, wintypes.ULONG]
+        bcrypt.BCryptCloseAlgorithmProvider.restype = ctypes.c_long
+        _BCRYPT_CONFIGURED = True
+    return bcrypt
+
+
 def aes256_ctr_xor_windows(
     key: bytes,
     iv: bytes,
@@ -72,9 +150,8 @@ def aes256_ctr_xor_windows(
         return None
     if not data:
         return b""
-    try:
-        bcrypt = ctypes.windll.bcrypt
-    except Exception:
+    bcrypt = _get_bcrypt()
+    if bcrypt is None:
         return None
 
     h_alg = ctypes.c_void_p()
@@ -102,39 +179,39 @@ def aes256_ctr_xor_windows(
             return None
 
         counter = int.from_bytes(iv, "big")
-        out = bytearray()
         mask128 = (1 << 128) - 1
-        keystream_buf = (ctypes.c_ubyte * 16)()
-        cb_res = wintypes.ULONG()
-        pos = 0
+        start_block = byte_offset // 16
+        in_block = byte_offset % 16
+        end_block = (byte_offset + len(data) - 1) // 16
+        num_blocks = end_block - start_block + 1
+        total_bytes = num_blocks * 16
 
-        while pos < len(data):
-            abs_pos = byte_offset + pos
-            block_idx = abs_pos // 16
-            in_block = abs_pos % 16
-            block = ((counter + block_idx) & mask128).to_bytes(16, "big")
-            in_buf = (ctypes.c_ubyte * 16).from_buffer_copy(block)
-            rc = bcrypt.BCryptEncrypt(
-                h_key,
-                in_buf,
-                16,
-                None,
-                None,
-                0,
-                keystream_buf,
-                16,
-                ctypes.byref(cb_res),
-                0,
+        blocks = bytearray(total_bytes)
+        for i in range(num_blocks):
+            blocks[i * 16 : (i + 1) * 16] = ((counter + start_block + i) & mask128).to_bytes(
+                16, "big"
             )
-            if rc != 0:
-                return None
-            take = min(16 - in_block, len(data) - pos)
-            ks = bytes(keystream_buf)
-            for idx in range(take):
-                out.append(data[pos + idx] ^ ks[in_block + idx])
-            pos += take
 
-        return bytes(out)
+        in_buf = (ctypes.c_ubyte * total_bytes).from_buffer(blocks)
+        out_buf = (ctypes.c_ubyte * total_bytes)()
+        cb_res = wintypes.ULONG()
+        rc = bcrypt.BCryptEncrypt(
+            h_key,
+            in_buf,
+            total_bytes,
+            None,
+            None,
+            0,
+            out_buf,
+            total_bytes,
+            ctypes.byref(cb_res),
+            0,
+        )
+        if rc != 0 or int(cb_res.value) < total_bytes:
+            return None
+
+        ks = memoryview(out_buf).tobytes()[in_block : in_block + len(data)]
+        return _xor_bytes(data, ks)
     finally:
         if h_key.value:
             bcrypt.BCryptDestroyKey(h_key)
@@ -302,7 +379,7 @@ _DC_WS_FALLBACK_IPS: dict[int, tuple[str, ...]] = {
     2: ("149.154.167.220", "149.154.175.205"),
     3: ("149.154.175.205", "149.154.167.220"),
     4: ("149.154.167.220", "149.154.175.205"),
-    5: ("149.154.167.220", "149.154.175.205"),
+    5: ("91.108.56.130", "149.154.167.220", "149.154.175.205"),
 }
 
 
@@ -474,6 +551,8 @@ class WebSocketClient:
             try:
                 sock = ctx.wrap_socket(raw_sock, server_hostname=host)
             except OSError as exc:
+                if skip_ips is not None and peer_ip:
+                    skip_ips.add(peer_ip)
                 raw_sock.close()
                 raise ConnectionError(f"TLS {host} ({peer_ip}): {exc}") from exc
 
@@ -493,18 +572,23 @@ class WebSocketClient:
             "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n"
             "\r\n"
         ).encode("ascii")
-        sock.sendall(req)
+        try:
+            sock.sendall(req)
 
-        resp_buf = bytearray()
-        while b"\r\n\r\n" not in resp_buf:
-            chunk = sock.recv(4096)
-            if not chunk:
+            resp_buf = bytearray()
+            while b"\r\n\r\n" not in resp_buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError(f"EOF during WebSocket handshake ({host}/{peer_ip})")
+                resp_buf.extend(chunk)
+                if len(resp_buf) > 16384:
+                    raise ConnectionError("WebSocket handshake response too large")
+        except Exception:
+            try:
                 sock.close()
-                raise ConnectionError(f"EOF during WebSocket handshake ({host}/{peer_ip})")
-            resp_buf.extend(chunk)
-            if len(resp_buf) > 16384:
-                sock.close()
-                raise ConnectionError("WebSocket handshake response too large")
+            except OSError:
+                pass
+            raise
 
         head_bytes, extra_bytes = bytes(resp_buf).split(b"\r\n\r\n", 1)
         head_raw = head_bytes.decode("latin-1", errors="replace")
@@ -525,7 +609,8 @@ class WebSocketClient:
                             path=new_path,
                             use_tls=use_tls,
                             timeout=timeout,
-                            fallback_ip=fallback_ip,
+                            fallback_ip=fallback_ip if new_host == host else None,
+                            skip_ips=skip_ips,
                             _redirects_left=_redirects_left - 1,
                         )
             raise ConnectionError(f"WS {host} ({peer_ip}) rejected: {status_line or 'empty'}")
@@ -558,7 +643,7 @@ class WebSocketClient:
             header.extend(struct.pack("!Q", length))
         header.extend(mask_key)
 
-        masked = bytes(b ^ mask_key[idx & 3] for idx, b in enumerate(payload))
+        masked = _mask_ws_payload(payload, mask_key)
         with self._send_lock:
             self._sock.sendall(bytes(header) + masked)
 
@@ -587,7 +672,7 @@ class WebSocketClient:
             mask_key = self._read_exact(4) if masked else b""
             payload = self._read_exact(length) if length else b""
             if masked and payload:
-                payload = bytes(b ^ mask_key[idx & 3] for idx, b in enumerate(payload))
+                payload = _mask_ws_payload(payload, mask_key)
 
             if opcode == 0x08:  # CLOSE
                 try:
@@ -654,6 +739,7 @@ class TelegramWsBridge:
         self._connections = 0
         self._ws_relayed = 0
         self._tcp_fallback = 0
+        self._direct_ws_failed_until: float = 0.0
 
     @property
     def running(self) -> bool:
@@ -685,7 +771,12 @@ class TelegramWsBridge:
         srv: socket.socket | None = None
         for candidate_port in ports:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                # On Windows, SO_REUSEADDR allows two processes to bind the exact same port;
+                # SO_EXCLUSIVEADDRUSE guarantees clean port conflict detection.
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind((self.host, candidate_port))
                 sock.listen(64)
@@ -816,26 +907,44 @@ class TelegramWsBridge:
         failed_tcp_ips: set[str] = set()
         fallback_ips = _DC_WS_FALLBACK_IPS.get(dc_id, ("149.154.167.220",))
         ws_hosts = candidate_ws_hosts(dc_id, is_media=is_media)[:3]
-        for host in ws_hosts:
-            try:
-                return WebSocketClient.connect(
-                    host,
-                    timeout=1.5,
-                    fallback_ip=fallback_ips,
-                    skip_ips=failed_tcp_ips,
-                )
-            except Exception as exc:
-                errors.append(f"{host}: {exc}")
 
         raw_worker = self._worker_getter() if self._worker_getter is not None else ""
         worker_host = _normalize_worker_host(raw_worker) or _load_worker_host()
-        if worker_host:
+
+        # If direct WSS recently failed on this network (ISP IP-block on 149.154.*), go straight
+        # to the configured Cloudflare Worker instead of burning 10-15s on dead IPs each reconnect.
+        if worker_host and time.monotonic() < self._direct_ws_failed_until:
             try:
                 return WebSocketClient.connect(
                     worker_host,
                     path=f"/{ws_hosts[0]}/apiws",
                     timeout=3.0,
                 )
+            except Exception as exc:
+                errors.append(f"worker({worker_host}): {exc}")
+
+        for host in ws_hosts:
+            try:
+                ws = WebSocketClient.connect(
+                    host,
+                    timeout=1.5,
+                    fallback_ip=fallback_ips,
+                    skip_ips=failed_tcp_ips,
+                )
+                self._direct_ws_failed_until = 0.0
+                return ws
+            except Exception as exc:
+                errors.append(f"{host}: {exc}")
+
+        if worker_host and time.monotonic() >= self._direct_ws_failed_until:
+            try:
+                ws = WebSocketClient.connect(
+                    worker_host,
+                    path=f"/{ws_hosts[0]}/apiws",
+                    timeout=3.0,
+                )
+                self._direct_ws_failed_until = time.monotonic() + 120.0
+                return ws
             except Exception as exc:
                 errors.append(f"worker({worker_host}): {exc}")
 
@@ -991,9 +1100,24 @@ class TelegramWsBridge:
             dst_addr, dst_port = target
 
             first_chunk = client.recv(16384)
-            client.settimeout(None)
             if not first_chunk:
                 return
+            # Telegram's 64-byte obfuscated2 handshake may arrive split across TCP reads;
+            # top up to 64 bytes for known Telegram DC IPs unless it clearly starts as TLS/HTTP.
+            is_tls_or_http = first_chunk.startswith((b"\x16\x03", b"GET ", b"POST ", b"HEAD "))
+            if len(first_chunk) < 64 and not is_tls_or_http and ip_to_telegram_dc(dst_addr) is not None:
+                buf = bytearray(first_chunk)
+                client.settimeout(1.5)
+                while len(buf) < 64:
+                    try:
+                        more = client.recv(64 - len(buf))
+                    except OSError:
+                        break
+                    if not more:
+                        break
+                    buf.extend(more)
+                first_chunk = bytes(buf)
+            client.settimeout(None)
 
             extracted = inspect_obfuscated2_handshake(first_chunk)
             if extracted is not None:

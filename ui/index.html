@@ -1035,6 +1035,15 @@
     let busy = false;
     let workerSynced = false;
     let listsSynced = false;
+    let lastStrategiesKey = "";
+    let lastChipsKey = "";
+    let lastLogsText = "";
+
+    function showUiError(err) {
+      const errEl = document.getElementById("errorBanner");
+      errEl.textContent = String(err || "Ошибка операции");
+      errEl.classList.add("visible");
+    }
 
     function switchTab(tabId) {
       for (const name of ["overview", "network", "rules"]) {
@@ -1114,21 +1123,25 @@
         tuneInfo.classList.remove("visible");
       }
 
-      const grid = document.getElementById("strategiesGrid");
-      grid.innerHTML = "";
-      for (const item of state.strategies || []) {
-        const btn = document.createElement("button");
-        btn.className = "strat-card" + (item.id === state.strategy ? " selected" : "");
-        btn.onclick = () => selectStrategy(item.id);
-        const t = document.createElement("div");
-        t.className = "strat-title";
-        t.textContent = item.title;
-        const s = document.createElement("div");
-        s.className = "strat-sub";
-        s.textContent = item.subtitle;
-        btn.appendChild(t);
-        btn.appendChild(s);
-        grid.appendChild(btn);
+      const stratKey = JSON.stringify([state.strategy, state.strategies || []]);
+      if (stratKey !== lastStrategiesKey) {
+        lastStrategiesKey = stratKey;
+        const grid = document.getElementById("strategiesGrid");
+        grid.innerHTML = "";
+        for (const item of state.strategies || []) {
+          const btn = document.createElement("button");
+          btn.className = "strat-card" + (item.id === state.strategy ? " selected" : "");
+          btn.onclick = () => selectStrategy(item.id);
+          const t = document.createElement("div");
+          t.className = "strat-title";
+          t.textContent = item.title;
+          const s = document.createElement("div");
+          s.className = "strat-sub";
+          s.textContent = item.subtitle;
+          btn.appendChild(t);
+          btn.appendChild(s);
+          grid.appendChild(btn);
+        }
       }
 
       for (const key of ["telegram", "discord", "youtube", "meta_x", "popular", "dev_media", "rf_registry"]) {
@@ -1176,20 +1189,24 @@
       document.getElementById("trayRow").classList.toggle("on", Boolean(state.minimize_to_tray));
       document.getElementById("autostartRow").classList.toggle("on", Boolean(state.autostart));
 
-      // Overview status chips
-      const chipsWrap = document.getElementById("overviewChips");
-      chipsWrap.innerHTML = "";
+      // Overview status chips (rebuild only when changed so hover/clicks are never interrupted)
       const chipSpecs = [
         { text: state.ru_bypass_protect ? "РФ-сайты: защищены" : "РФ-защита: выкл", cls: state.ru_bypass_protect ? "ok" : "" },
         { text: state.quic_drop ? "QUIC: Drop (TCP)" : "QUIC: Fake", cls: "" },
         { text: tg.enabled ? `TG :${tg.port}` : "TG-мост: ожидание", cls: tg.enabled ? "ok" : "" },
         { text: acFound.length ? `Античит: ${acFound[0]}` : "Игры: безопасно", cls: acFound.length ? "warn" : "ok" },
       ];
-      for (const c of chipSpecs) {
-        const span = document.createElement("span");
-        span.className = "chip-tag " + c.cls;
-        span.textContent = c.text;
-        chipsWrap.appendChild(span);
+      const chipsKey = JSON.stringify(chipSpecs);
+      if (chipsKey !== lastChipsKey) {
+        lastChipsKey = chipsKey;
+        const chipsWrap = document.getElementById("overviewChips");
+        chipsWrap.innerHTML = "";
+        for (const c of chipSpecs) {
+          const span = document.createElement("span");
+          span.className = "chip-tag " + c.cls;
+          span.textContent = c.text;
+          chipsWrap.appendChild(span);
+        }
       }
 
       // Render diagnostics cards safely without innerHTML on dynamic fields
@@ -1222,9 +1239,25 @@
         listsSynced = true;
       }
 
-      const logBody = document.getElementById("logBody");
-      logBody.textContent = (state.logs || []).join("\n");
-      if (logsOpen) logBody.scrollTop = logBody.scrollHeight;
+      const logsText = (state.logs || []).join("\n");
+      if (logsText !== lastLogsText) {
+        lastLogsText = logsText;
+        const logBody = document.getElementById("logBody");
+        logBody.textContent = logsText;
+        if (logsOpen) logBody.scrollTop = logBody.scrollHeight;
+      }
+    }
+
+    async function runApiAction(fn) {
+      if (busy || !window.pywebview || !window.pywebview.api) return;
+      busy = true;
+      try {
+        render(await fn(window.pywebview.api));
+      } catch (err) {
+        showUiError(err);
+      } finally {
+        busy = false;
+      }
     }
 
     async function refreshState() {
@@ -1245,9 +1278,7 @@
           : await window.pywebview.api.start();
         render(state);
       } catch (err) {
-        const errEl = document.getElementById("errorBanner");
-        errEl.textContent = String(err || "Ошибка запуска");
-        errEl.classList.add("visible");
+        showUiError(err || "Ошибка запуска");
         statusEl.textContent = "Ошибка";
       } finally {
         busy = false;
@@ -1255,59 +1286,52 @@
     }
 
     async function selectStrategy(id) {
-      if (window.pywebview?.api) render(await window.pywebview.api.set_strategy(id));
+      await runApiAction((api) => api.set_strategy(id));
     }
 
     async function toggleService(name) {
-      if (!currentState || !window.pywebview?.api) return;
+      if (!currentState) return;
       const next = { ...(currentState.services || {}) };
       next[name] = !next[name];
       if (!Object.values(next).some(Boolean)) return;
-      render(await window.pywebview.api.set_services(next));
+      await runApiAction((api) => api.set_services(next));
     }
 
     async function toggleRuProtect() {
-      if (currentState && window.pywebview?.api) {
-        render(await window.pywebview.api.set_ru_bypass_protect(!currentState.ru_bypass_protect));
-      }
+      if (!currentState) return;
+      await runApiAction((api) => api.set_ru_bypass_protect(!currentState.ru_bypass_protect));
     }
 
     async function toggleUdp() {
-      if (currentState && window.pywebview?.api) {
-        render(await window.pywebview.api.set_udp(!currentState.udp_enabled));
-      }
+      if (!currentState) return;
+      await runApiAction((api) => api.set_udp(!currentState.udp_enabled));
     }
 
     async function toggleQuicDrop() {
-      if (currentState && window.pywebview?.api) {
-        render(await window.pywebview.api.set_quic_drop(!currentState.quic_drop));
-      }
+      if (!currentState) return;
+      await runApiAction((api) => api.set_quic_drop(!currentState.quic_drop));
     }
 
     async function toggleAutoPauseAnticheat() {
-      if (currentState && window.pywebview?.api) {
-        const cur = Boolean(currentState.anticheat && currentState.anticheat.auto_pause);
-        render(await window.pywebview.api.set_anticheat_auto_pause(!cur));
-      }
+      if (!currentState) return;
+      const cur = Boolean(currentState.anticheat && currentState.anticheat.auto_pause);
+      await runApiAction((api) => api.set_anticheat_auto_pause(!cur));
     }
 
     async function toggleMinimizeTray() {
-      if (currentState && window.pywebview?.api) {
-        render(await window.pywebview.api.set_minimize_to_tray(!currentState.minimize_to_tray));
-      }
+      if (!currentState) return;
+      await runApiAction((api) => api.set_minimize_to_tray(!currentState.minimize_to_tray));
     }
 
     async function toggleAutostart() {
-      if (currentState && window.pywebview?.api) {
-        render(await window.pywebview.api.set_autostart(!currentState.autostart));
-      }
+      if (!currentState) return;
+      await runApiAction((api) => api.set_autostart(!currentState.autostart));
     }
 
     async function toggleTgBridge() {
-      if (currentState && window.pywebview?.api) {
-        const cur = currentState.tg_ws_enabled !== false;
-        render(await window.pywebview.api.set_tg_ws_enabled(!cur));
-      }
+      if (!currentState) return;
+      const cur = currentState.tg_ws_enabled !== false;
+      await runApiAction((api) => api.set_tg_ws_enabled(!cur));
     }
 
     async function runDiagnostics() {
@@ -1405,19 +1429,33 @@
     }
 
     async function saveLists() {
-      if (!window.pywebview?.api) return;
-      const doms = _parseListText(document.getElementById("customDomainsInput").value);
-      const procs = _parseListText(document.getElementById("excludedProcsInput").value);
-      listsSynced = false;
-      await window.pywebview.api.set_custom_domains(doms);
-      render(await window.pywebview.api.set_excluded_processes(procs));
+      if (busy || !window.pywebview?.api) return;
+      busy = true;
+      const btn = document.getElementById("saveListsBtn");
+      btn.disabled = true;
+      try {
+        const doms = _parseListText(document.getElementById("customDomainsInput").value);
+        const procs = _parseListText(document.getElementById("excludedProcsInput").value);
+        listsSynced = false;
+        render(await window.pywebview.api.set_lists(doms, procs));
+      } catch (err) {
+        showUiError(err);
+      } finally {
+        btn.disabled = false;
+        busy = false;
+      }
     }
 
     async function runAutoTune() {
       if (busy || !window.pywebview?.api) return;
       busy = true;
+      const btn = document.getElementById("tuneBtn");
+      btn.disabled = true;
+      btn.textContent = "Подбор...";
       try {
         render(await window.pywebview.api.auto_tune());
+      } catch (err) {
+        showUiError(err);
       } finally {
         busy = false;
       }
@@ -1426,15 +1464,20 @@
     async function updateRegistry() {
       if (busy || !window.pywebview?.api) return;
       busy = true;
+      const btn = document.getElementById("regBtn");
+      btn.disabled = true;
       try {
         render(await window.pywebview.api.update_registry());
+      } catch (err) {
+        showUiError(err);
       } finally {
+        btn.disabled = false;
         busy = false;
       }
     }
 
     async function connectTelegramDesktop() {
-      if (window.pywebview?.api) render(await window.pywebview.api.open_telegram_proxy());
+      await runApiAction((api) => api.open_telegram_proxy());
     }
 
     async function clearLogs() {
